@@ -6,6 +6,10 @@ on:
         description: 'Version matching bridge.py, e.g. 1.4.2'
         required: true
         type: string
+      verify_only:
+        description: 'Verify key and build without publishing'
+        type: boolean
+        default: true
 permissions:
   contents: write
 concurrency:
@@ -26,6 +30,7 @@ jobs:
       - name: Validate and sign
         env:
           RELEASE_VERSION: ${{ inputs.version }}
+          VERIFY_ONLY: ${{ inputs.verify_only }}
           BRIDGE_SIGNING_KEY_PEM: ${{ secrets.BRIDGE_SIGNING_KEY_PEM }}
         run: |
           set -eu
@@ -36,7 +41,9 @@ jobs:
           from cryptography.hazmat.primitives import serialization, hashes
           from cryptography.hazmat.primitives.asymmetric import padding
           v = os.environ['RELEASE_VERSION']
-          assert updater.version(v) > updater.version(updater.read_json(pathlib.Path('release/manifest.json'))['version'])
+          current = updater.version(updater.read_json(pathlib.Path('release/manifest.json'))['version'])
+          verify_only = os.environ['VERIFY_ONLY'].lower() == 'true'
+          assert updater.version(v) >= current if verify_only else updater.version(v) > current
           pem = os.environ.pop('BRIDGE_SIGNING_KEY_PEM').encode()
           with tempfile.TemporaryDirectory() as tmp:
               root = pathlib.Path(tmp)
@@ -50,10 +57,11 @@ jobs:
               private = serialization.load_pem_private_key(pem, password=None)
               private.public_key().verify((out/'manifest.json.sig').read_bytes(), (out/'manifest.json').read_bytes(), padding.PKCS1v15(), hashes.SHA256())
               for f in out.iterdir():
-                  if f.name != 'public-key.xml':
+                  if not verify_only and f.name != 'public-key.xml':
                       shutil.copyfile(f, pathlib.Path('release') / f.name)
           PY
       - name: Publish signed files atomically
+        if: ${{ !inputs.verify_only }}
         env:
           RELEASE_VERSION: ${{ inputs.version }}
         run: |
