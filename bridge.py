@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("NN_DATA_DIR", str(BASE / "data")))
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 HOST = "127.0.0.1"
 PORT = 8768
 MAX_BODY = 32768
@@ -212,31 +212,81 @@ def playwright_probe():
             return {"state":"passed","browser":"Chromium","scope":"offline fixture, no external URLs","checks":["launch","fill","click","read"]}
         finally:browser.close()
 
-def setup_playwright():
+def setup_playwright(approved=False):
     verify_worker()
-    if os.name!="nt" or not sys.stdin.isatty():raise RuntimeError("Local Windows terminal required")
+    if os.name!="nt" or (not approved and not sys.stdin.isatty()):raise RuntimeError("Local Windows terminal required")
     dest=DATA/"playwright-venv"
-    if input("Install official Playwright 1.62.0 and Chromium in Bridge data folder? Type INSTALL: ")!="INSTALL":return {"state":"cancelled"}
-    if not dest.exists():subprocess.run([sys.executable,"-I","-m","venv",str(dest)],check=True,timeout=180)
+    if not approved and input("Install official Playwright 1.62.0 and Chromium in Bridge data folder? Type INSTALL: ")!="INSTALL":return {"state":"cancelled"}
+    python=Path(sys.executable).with_name("python.exe")
+    if not python.is_file():raise RuntimeError("Python executable missing")
+    if not dest.exists():subprocess.run([str(python),"-I","-m","venv",str(dest)],check=True,timeout=180)
     exe=dest/"Scripts"/"python.exe"
     subprocess.run([str(exe),"-I","-m","pip","--isolated","install","--index-url","https://pypi.org/simple","--only-binary=:all:","playwright==1.62.0"],check=True,timeout=900)
     subprocess.run([str(exe),"-I","-m","playwright","install","chromium"],check=True,timeout=1200)
     setup_log();audit("playwright_setup_completed")
     return playwright_smoke()
 
-def setup_pad():
+def setup_pad(approved=False):
     verify_worker()
-    if os.name!="nt" or not sys.stdin.isatty():raise RuntimeError("Local Windows terminal required")
+    if os.name!="nt" or (not approved and not sys.stdin.isatty()):raise RuntimeError("Local Windows terminal required")
     if integration_status()["pad_protocol_registered"]:return {"state":"already_registered","note":"Flow test not verified"}
     winget=Path(os.environ["LOCALAPPDATA"])/"Microsoft/WindowsApps/winget.exe"
     if not winget.exists():raise RuntimeError("WinGet missing")
     common=["--id","Microsoft.PowerAutomateDesktop","--exact","--source","winget"]
-    subprocess.run([str(winget),"show",*common],check=True,timeout=90)
-    if input("Install Microsoft Power Automate Desktop? The interactive installer may need UAC and acceptance of terms. Type INSTALL: ")!="INSTALL":return {"state":"cancelled"}
+    subprocess.run([str(winget),"show",*common],check=True,timeout=90,creationflags=subprocess.CREATE_NEW_CONSOLE)
+    if not approved and input("Install Microsoft Power Automate Desktop? The interactive installer may need UAC and acceptance of terms. Type INSTALL: ")!="INSTALL":return {"state":"cancelled"}
     # Interactive Microsoft installer: no automatic EULA, remote desktop, gateway or unattended runtime.
-    subprocess.run([str(winget),"install",*common,"--interactive","--override","-DISABLETURNONRDP -SKIPGATEWAYSUPPORT -SKIPENABLEPIPMODE -DONOTINSTALLMACHINERUNTIME"],check=True,timeout=1200)
+    subprocess.run([str(winget),"install",*common,"--interactive","--override","-DISABLETURNONRDP -SKIPGATEWAYSUPPORT -SKIPENABLEPIPMODE -DONOTINSTALLMACHINERUNTIME"],check=True,timeout=1200,creationflags=subprocess.CREATE_NEW_CONSOLE)
     setup_log();audit("pad_installer_returned_success")
     return {"state":"installer_returned_success","status":integration_status(),"note":"Verify actual flow separately"}
+
+def native_setup_approval():
+    verify_worker()
+    if os.name!="nt":return False
+    # Visible owner decision on the local Windows desktop. No browser endpoint can answer it.
+    msg=("Install official Playwright 1.62.0 + Chromium into Bridge's private Python environment, "
+         "and Microsoft Power Automate Desktop via WinGet if missing?\n\n"
+         "PAD may show its own installer, EULA and UAC. No remote desktop or gateway requested. "
+         "Only click Yes if you requested this. Default: No.")
+    return ctypes.windll.user32.MessageBoxW(None,msg,"NganNguyet Bridge - local installation approval",0x4|0x20|0x100|0x10000)==6
+
+class IntegrationSetup:
+    def __init__(self,gateway,approve=native_setup_approval,pw=setup_playwright,pad=setup_pad):
+        self.g=gateway;self.approve=approve;self.pw=pw;self.pad=pad
+        self.state={"state":"not_requested"}
+    def status(self):
+        with self.g.lock:return json.loads(json.dumps(self.state))
+    def request(self):
+        with self.g.lock:
+            if self.g.closing or self.g.local_setup_busy:return {"state":"busy"}
+            self.g.local_setup_busy=True;self.state={"state":"waiting_local_approval"}
+        audit("integration_setup_requested")
+        threading.Thread(target=self.run,daemon=True).start()
+        return {"state":"waiting_local_approval","note":"Approve only in the native Windows dialog, not the browser."}
+    def run(self):
+        result={}
+        try:
+            if not self.approve():
+                with self.g.lock:self.state={"state":"cancelled"}
+                audit("integration_setup_denied");return
+            audit("integration_setup_locally_approved")
+            for name,fn in (("playwright",self.pw),("pad",self.pad)):
+                with self.g.lock:self.state={"state":"installing","tool":name,"results":dict(result)}
+                try:
+                    if name=="playwright":
+                        try:r=playwright_smoke()
+                        except Exception:r=fn(approved=True)
+                    else:r=fn(approved=True)
+                    result[name]=r
+                except Exception as exc:
+                    result[name]={"state":"failed","error_type":type(exc).__name__}
+                audit("integration_setup_result",tool=name,state=result[name].get("state","unknown"))
+            with self.g.lock:self.state={"state":"finished","results":result}
+        except Exception as exc:
+            with self.g.lock:self.state={"state":"failed","error_type":type(exc).__name__}
+            audit("integration_setup_failed")
+        finally:
+            with self.g.lock:self.g.local_setup_busy=False
 
 def execute(obj):
     action = obj["action"]
@@ -312,6 +362,7 @@ class Gateway:
         self.jobs = {}
         self.recent = []
         self.closing = False
+        self.local_setup_busy = False
     def authenticate(self, header, admin=False):
         expected = "Bearer " + (self.approval if admin else self.client)
         if not isinstance(header, str) or not hmac.compare_digest(header.encode(), expected.encode()):
@@ -445,7 +496,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise Fault(400, "Confirm STOP")
             with g.lock:
                 g.clean()
-                if any(j["state"] in ("pending","running") for j in g.jobs.values()):raise Fault(409,"Pending or running approval work")
+                if g.local_setup_busy or any(j["state"] in ("pending","running") for j in g.jobs.values()):raise Fault(409,"Pending or running approval work")
                 g.closing=True
             audit("local_stop_requested")
             return 200, {"state": "stopping"}
@@ -571,7 +622,7 @@ def main():
         setup_log()
         with Server(Gateway(key("client"), key("approval"))) as server:
             from dashboard import Dashboard
-            server.dashboard=Dashboard(server.gateway,key("ui"),PORT,VERSION)
+            server.dashboard=Dashboard(server.gateway,key("ui"),PORT,VERSION,DATA/"ui-sessions.json",maintenance=IntegrationSetup(server.gateway))
             audit("server_started", port=PORT, worker_token=worker_status())
             def periodic():
                 while True:
