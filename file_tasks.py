@@ -109,3 +109,36 @@ def report(root,output,name,expected_hash):
             z.writestr("_rels/.rels",'<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
             z.writestr("word/document.xml",ET.tostring(doc,encoding="utf-8",xml_declaration=True))
     return {"file":out.name,"folder":"data/output","rows":summary["rows"],"source_sha256":expected_hash}
+
+# Bounded retrieval from owner-selected local UTF-8 text; no persistent index or network path.
+RAG_NAME=re.compile(r"[^/\\:\x00-\x1f]{1,120}\.(txt|md)$",re.I)
+def knowledge_chunks(root):
+    directory(root)
+    chunks=[]
+    for p in sorted(root.iterdir(),key=lambda p:p.name.casefold())[:100]:
+        if not RAG_NAME.fullmatch(p.name) or p.name.startswith("."):continue
+        s=plain(p)
+        if not stat.S_ISREG(s.st_mode) or s.st_nlink!=1 or s.st_size>32768:continue
+        with p.open("rb") as f: raw=f.read(32769)
+        if len(raw)>32768:continue
+        text=raw.decode("utf-8-sig")
+        for i in range(0,len(text),700):
+            part=text[i:i+850].strip()
+            if part:chunks.append({"file":p.name,"offset":i,"text":part})
+            if len(chunks)>24:raise ValueError("Knowledge set exceeds 24 chunks; narrow the folder")
+    return chunks
+
+def rag_rank(chunks, question, embed):
+    vectors=embed([question]+[c["text"] for c in chunks])
+    if len(vectors)!=len(chunks)+1:raise ValueError("Invalid embedding count")
+    def unit(v):
+        if not isinstance(v,list) or not 1<=len(v)<=4096 or any(type(x) not in (int,float) or not math.isfinite(x) for x in v):raise ValueError("Invalid embedding")
+        norm=math.sqrt(sum(x*x for x in v))
+        if not norm or not math.isfinite(norm):raise ValueError("Invalid embedding norm")
+        return [x/norm for x in v]
+    q=unit(vectors[0]); ranked=[]
+    for c,v in zip(chunks,vectors[1:]):
+        u=unit(v)
+        if len(u)!=len(q):raise ValueError("Embedding dimensions differ")
+        ranked.append(dict(c,score=round(sum(x*y for x,y in zip(q,u)),5)))
+    return sorted(ranked,key=lambda c:-c["score"])[:3]
