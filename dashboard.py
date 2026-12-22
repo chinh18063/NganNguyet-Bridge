@@ -57,6 +57,8 @@ class Dashboard:
         mf='<label>Ánh xạ cột (JSON; cột A=1, B=2...)<input name="map" required maxlength="600" placeholder="Xem ví dụ"></label><p><small>Ví dụ: {"sheet":"Imax","header_row":1,"station":1,"imax":2,"rated":3,"owner":4}</small></p>'
         info+='</section><section><h2>Excel / sàng lọc Imax</h2><p>Đọc dữ liệu trước; chỉ dùng Imax và định mức cùng đơn vị A. Không tự thực hiện san tải.</p>'
         info+=self.form(csrf,"xlsx_profile","Đọc cấu trúc Excel",xf)+self.form(csrf,"imax_suggest","Gợi ý ánh xạ cột Imax",xf)+self.form(csrf,"imax_screen","Sàng lọc Imax",xf+mf)+self.form(csrf,"write_imax_report","Yêu cầu xuất Excel Imax",xf+mf)
+        info+='</section><section><h2>RAG và tự động hóa</h2><p>Chỉ đọc TXT/MD đã chọn trong data/knowledge. Không gửi tài liệu lên Internet. Playwright kiểm tra trang mẫu ngoại tuyến.</p>'
+        info+=self.form(csrf,"integration_status","Kiểm tra tích hợp")+self.form(csrf,"rag_demo","Thử RAG mẫu")+self.form(csrf,"rag_ask","Hỏi kho tri thức",'<label>Câu hỏi<input name="prompt" maxlength="500" required></label>')+self.form(csrf,"playwright_smoke","Thử Playwright")
         info+='</section><section><h2>Trạng thái công việc</h2><form method="post" action="/ui/job"><input type="hidden" name="csrf" value="'+esc(csrf)+'"><label>Mã công việc<input name="id" pattern="[a-f0-9]{32}" required></label><button>Kiểm tra</button></form></section>'
         if result is not None: info='<section><h2>Kết quả</h2><pre>'+esc(json.dumps(result,ensure_ascii=False,indent=2))+'</pre></section>'+info
         self.send(h,200,info,cookie)
@@ -88,9 +90,10 @@ class Dashboard:
             self.g.limit()
             if h.path=="/ui/run":
                 action=f.get("action")
-                if action not in ("health","system_status","services","workspace_inventory","csv_profile","write_csv_report","table_inventory","xlsx_profile","imax_suggest","imax_screen","write_imax_report","output_inventory","maintenance_status","check_updates"):
+                if action not in ("health","system_status","services","workspace_inventory","csv_profile","write_csv_report","table_inventory","xlsx_profile","imax_suggest","imax_screen","write_imax_report","output_inventory","maintenance_status","check_updates","integration_status","rag_demo","rag_ask","playwright_smoke"):
                     raise ValueError("Action not allowed in dashboard")
                 obj={"action":action}
+                if action=="rag_ask":obj["prompt"]=f.get("prompt","")
                 if action in ("csv_profile","write_csv_report"): obj["file"]=f.get("file","")
                 if action in ("xlsx_profile","imax_suggest","imax_screen","write_imax_report"):
                     obj["file"]=f.get("file","")
