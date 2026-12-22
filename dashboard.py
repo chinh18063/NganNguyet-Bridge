@@ -1,5 +1,5 @@
 """Local HTML interface with separate password/session; never grants approval."""
-import hmac, html, json, secrets, threading, time
+import hmac, html, json, secrets, threading, time, re, os, tempfile
 from urllib.parse import parse_qs
 from http.cookies import SimpleCookie
 from pathlib import Path
@@ -7,31 +7,75 @@ from pathlib import Path
 CSS="""body{font:16px system-ui;background:#f3f5fa;color:#162138;margin:0}main{max-width:850px;margin:40px auto;padding:20px}header{background:#142748;color:#fff;padding:22px 28px;border-radius:14px}section{background:#fff;border:1px solid #dce2eb;border-radius:12px;padding:20px;margin:16px 0}button{background:#1761b0;color:#fff;padding:10px 14px;border:0;border-radius:7px;cursor:pointer;margin:5px}input,select{padding:9px;border:1px solid #b9c6d8;border-radius:6px;width:95%;max-width:460px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eef2f7;padding:14px;border-radius:8px}a{color:#1761b0}label{display:block;margin:10px 0}small{color:#54657b}"""
 def esc(v): return html.escape(str(v),quote=True)
 class Dashboard:
-    def __init__(self, gateway, password, port, version="1.4"):
+    SESSION_TTL=8*3600
+    def __init__(self, gateway, password, port, version="1.4", session_file=None, clock=time.time, maintenance=None):
         self.version=version
         self.g=gateway; self.password=password; self.origin=f"http://127.0.0.1:{port}"
-        self.sessions={}; self.lock=threading.Lock(); self.failed=[]
+        self.session_file=Path(session_file) if session_file else None
+        self.clock=clock;self.maintenance=maintenance
+        self.lock=threading.Lock(); self.failed=[];self.sessions=self.load_sessions()
+    def mac(self, context, value):
+        return hmac.digest(self.password.encode(),context+b"\0"+value,"sha256").hex()
+    def digest(self,sid):
+        return self.mac(b"session-id-v1",sid.encode("ascii"))
+    def csrf(self,sid):
+        return self.mac(b"csrf-v1",sid.encode("ascii"))
+    def load_sessions(self):
+        if self.session_file is None:return {}
+        try:
+            from file_tasks import plain
+            plain(self.session_file)
+            with self.session_file.open("rb") as f:raw=f.read(8193)
+            if len(raw)>8192:return {}
+            envelope=json.loads(raw)
+            data=envelope["data"].encode("ascii")
+            if not hmac.compare_digest(envelope["mac"],self.mac(b"session-store-v1",data)):return {}
+            obj=json.loads(data)
+            now=self.clock()
+            if not isinstance(obj,dict) or len(obj)>10:return {}
+            return {k:exp for k,exp in obj.items() if re.fullmatch("[a-f0-9]{64}",k) and type(exp) is int and now<exp<=now+self.SESSION_TTL}
+        except (OSError,ValueError,TypeError,KeyError,AttributeError):return {}
+    def save_sessions(self, sessions):
+        if self.session_file is not None:
+            from file_tasks import directory
+            directory(self.session_file.parent)
+            data=json.dumps(sessions,sort_keys=True,separators=(",",":"))
+            raw=json.dumps({"data":data,"mac":self.mac(b"session-store-v1",data.encode("ascii"))}).encode("ascii")
+            with tempfile.NamedTemporaryFile(dir=self.session_file.parent,delete=False) as f:
+                tmp=Path(f.name)
+                f.write(raw);f.flush();os.fsync(f.fileno())
+            try:os.replace(tmp,self.session_file)
+            finally:tmp.unlink(missing_ok=True)
+        self.sessions=sessions
     def find(self, handler):
         try:
             c=SimpleCookie(handler.headers.get("Cookie",""))
             sid=c["nn14_session"].value
-        except Exception: return None,None
+            if not re.fullmatch(r"[A-Za-z0-9_-]{43}",sid):return None,None
+        except Exception:return None,None
         with self.lock:
-            entry=self.sessions.get(sid)
-            if entry and entry[1]>time.monotonic(): return sid,entry[0]
+            now=self.clock()
+            expiry=self.sessions.get(self.digest(sid),0)
+            if now<expiry<=now+self.SESSION_TTL:return sid,self.csrf(sid)
         return None,None
     def login(self,password):
         with self.lock:
             now=time.monotonic()
             self.failed=[x for x in self.failed if now-x<60]
-            if len(self.failed)>=5: return None
+            if len(self.failed)>=5:return None
             if not hmac.compare_digest(password.encode(),self.password.encode()):
-                self.failed.append(now); return None
-            self.sessions={s:v for s,v in self.sessions.items() if v[1]>now}
-            if len(self.sessions)>=10: return None
-            sid=secrets.token_urlsafe(32); csrf=secrets.token_urlsafe(32)
-            self.sessions[sid]=(csrf,now+7200)
+                self.failed.append(now);return None
+            now=self.clock()
+            sessions={s:exp for s,exp in self.sessions.items() if now<exp<=now+self.SESSION_TTL}
+            if len(sessions)>=10:return None
+            sid=secrets.token_urlsafe(32);sessions[self.digest(sid)]=int(now+self.SESSION_TTL)
+            try:self.save_sessions(sessions)
+            except OSError:return None
             return sid
+    def logout(self,sid):
+        with self.lock:
+            sessions=dict(self.sessions);sessions.pop(self.digest(sid),None)
+            self.save_sessions(sessions)
     def send(self,h,status,content,cookie=None):
         page=('<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Ngân Nguyệt Bridge</title><style>'+CSS+'</style><main><header><h1>Ngân Nguyệt Bridge '+esc(self.version)+'</h1><p>Điều khiển cục bộ · Windows</p></header>'+content+'</main></html>').encode()
         h.send_response(status)
@@ -59,13 +103,16 @@ class Dashboard:
         info+=self.form(csrf,"xlsx_profile","Đọc cấu trúc Excel",xf)+self.form(csrf,"imax_suggest","Gợi ý ánh xạ cột Imax",xf)+self.form(csrf,"imax_screen","Sàng lọc Imax",xf+mf)+self.form(csrf,"write_imax_report","Yêu cầu xuất Excel Imax",xf+mf)
         info+='</section><section><h2>RAG và tự động hóa</h2><p>Chỉ đọc TXT/MD đã chọn trong data/knowledge. Không gửi tài liệu lên Internet. Playwright kiểm tra trang mẫu ngoại tuyến.</p>'
         info+=self.form(csrf,"integration_status","Kiểm tra tích hợp")+self.form(csrf,"rag_demo","Thử RAG mẫu")+self.form(csrf,"rag_ask","Hỏi kho tri thức",'<label>Câu hỏi<input name="prompt" maxlength="500" required></label>')+self.form(csrf,"playwright_smoke","Thử Playwright")
+        if self.maintenance:
+            info+=self.form(csrf,"request_setup","Yêu cầu cài công cụ (duyệt tại Windows)")+self.form(csrf,"setup_status","Tiến độ cài đặt")
         info+='</section><section><h2>Trạng thái công việc</h2><form method="post" action="/ui/job"><input type="hidden" name="csrf" value="'+esc(csrf)+'"><label>Mã công việc<input name="id" pattern="[a-f0-9]{32}" required></label><button>Kiểm tra</button></form></section>'
+        info+='<section><form method="post" action="/ui/logout"><input type="hidden" name="csrf" value="'+esc(csrf)+'"><button>Đăng xuất</button></form></section>'
         if result is not None: info='<section><h2>Kết quả</h2><pre>'+esc(json.dumps(result,ensure_ascii=False,indent=2))+'</pre></section>'+info
         self.send(h,200,info,cookie)
     def handle(self,h,post):
         if h.headers.get("Host")!=self.origin.removeprefix("http://"):
             self.send(h,403,"<p>Host không hợp lệ</p>"); return
-        _,csrf=self.find(h)
+        sid,csrf=self.find(h)
         if not post:
             if h.path.split("?",1)[0]!="/ui": self.send(h,404,"<p>Không tìm thấy</p>"); return
             if csrf: self.home(h,csrf); return
@@ -83,13 +130,21 @@ class Dashboard:
         if h.path=="/ui/login":
             sid=self.login(f.get("password",""))
             if not sid: self.send(h,401,'<p>Khóa sai hoặc vượt quá giới hạn. <a href="/ui">Thử lại</a></p>'); return
-            self.home(h,self.sessions[sid][0],cookie=f"nn14_session={sid}; HttpOnly; SameSite=Strict; Path=/ui; Max-Age=7200"); return
+            self.home(h,self.csrf(sid),cookie=f"nn14_session={sid}; HttpOnly; SameSite=Strict; Path=/ui; Max-Age={self.SESSION_TTL}"); return
         if not csrf or not hmac.compare_digest(f.get("csrf","").encode(),csrf.encode()):
             self.send(h,403,"<p>Phiên không hợp lệ</p>"); return
+        if h.path=="/ui/logout":
+            try:self.logout(sid)
+            except OSError:self.send(h,500,"<p>Không thể lưu thu hồi phiên. Thử lại.</p>");return
+            self.send(h,200,'<p>Đã đăng xuất. <a href="/ui">Đăng nhập</a></p>',cookie="nn14_session=; HttpOnly; SameSite=Strict; Path=/ui; Max-Age=0");return
         try:
             self.g.limit()
             if h.path=="/ui/run":
                 action=f.get("action")
+                if action in ("request_setup","setup_status") and self.maintenance:
+                    if set(f)!={"action","csrf"}:raise ValueError("Unexpected fields")
+                    res=self.maintenance.request() if action=="request_setup" else self.maintenance.status()
+                    self.home(h,csrf,res);return
                 if action not in ("health","system_status","services","workspace_inventory","csv_profile","write_csv_report","table_inventory","xlsx_profile","imax_suggest","imax_screen","write_imax_report","output_inventory","maintenance_status","check_updates","integration_status","rag_demo","rag_ask","playwright_smoke"):
                     raise ValueError("Action not allowed in dashboard")
                 obj={"action":action}
