@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("NN_DATA_DIR", str(BASE / "data")))
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 HOST = "127.0.0.1"
 PORT = 8768
 MAX_BODY = 32768
