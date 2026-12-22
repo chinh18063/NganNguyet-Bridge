@@ -1,5 +1,5 @@
 """Small, bounded, non-executing OOXML reader and Imax screening report."""
-import hashlib, io, math, posixpath, re, stat, uuid, zipfile
+import hashlib, io, math, posixpath, re, stat, unicodedata, uuid, zipfile
 from collections import Counter
 from xml.etree import ElementTree as ET
 from file_tasks import plain, directory
@@ -95,6 +95,36 @@ def profile(raw):
     return {"sheets":[{"name":name,"nonblank_rows":len(rows),
                       "preview":[{"row":i,"cells":{str(k):(v[:120] if isinstance(v,str) else v) for k,v in list(cells.items())[:20] if v is not None}} for i,cells in sorted(rows.items())[:5]]}
                      for name,rows in sheets.items()],"note":"Formula cells are not evaluated; use values-only copy when needed.","sha256":hashlib.sha256(raw).hexdigest()}
+def normalized_header(value):
+    if not isinstance(value,str): return ""
+    value=unicodedata.normalize("NFKD",value.casefold().replace("đ","d"))
+    value="".join(c for c in value if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+"," ",value).strip()
+
+HEADER_ALIASES={
+    "station":{"tram","ten tram","ten tba","tba","station","ma tram","ma tba"},
+    "imax":{"imax","imax a","i max","i max a","dong dien cuc dai a","dong dien lon nhat a"},
+    "rated":{"rated","rated a","dinh muc","dinh muc a","i dinh muc","i dinh muc a","dong dien dinh muc","dong dien dinh muc a","idm","idm a","i dm a"},
+    "owner":{"owner","so huu","chu so huu","doi tuong so huu","loai so huu"},
+}
+def suggest_mapping(raw):
+    candidates=[]; ambiguous=[]
+    for name,rows in workbook(raw).items():
+        # Look at the first 20 nonblank rows only; do not auto-select or infer units.
+        for ri,cells in sorted(rows.items())[:20]:
+            matches={k:[c for c,v in cells.items() if normalized_header(v) in aliases] for k,aliases in HEADER_ALIASES.items()}
+            if not all(matches[k] for k in ("station","imax","rated")): continue
+            if any(len(v)>1 for v in matches.values()):
+                ambiguous.append({"sheet":name,"header_row":ri,"matches":matches})
+                continue
+            m={"sheet":name,"header_row":ri,**{k:v[0] for k,v in matches.items() if v}}
+            mapping(m)
+            candidates.append({"map":m,"headers":{k:cells[v] for k,v in m.items() if k in HEADER_ALIASES}})
+    return {"state":"single_candidate" if len(candidates)==1 and not ambiguous else "review_required",
+            "candidates":candidates[:20],"candidate_count":len(candidates),
+            "ambiguous":ambiguous[:20],"ambiguous_count":len(ambiguous),
+            "sha256":hashlib.sha256(raw).hexdigest(),
+            "note":"Exact header aliases only. Review station identity and confirm both current columns are A; no automatic screening or write."}
 def mapping(m):
     required={"sheet","header_row","station","imax","rated"}
     if not isinstance(m,dict) or not required<=set(m) or set(m)-required-{"owner"}:
@@ -122,7 +152,9 @@ def screen(raw,m):
     # This arithmetic flag is not an engineering conclusion; no switching recommendations.
     counts=Counter(x[1].strip().casefold() for x in valid)
     ownership=Counter(str(x[5]) or "(trong)" for x in valid)
-    return valid,invalid,{"duplicate_station_names":sum(v>1 for v in counts.values()),"ownership_counts_top20":dict(ownership.most_common(20)),"valid_rows":len(valid),"invalid_rows":len(invalid),"at_or_above_rated":sum(x[6]=="Kiem tra" for x in valid),"invalid_row_preview":invalid[:30],"mapped_headers":{str(c):hdr[c] for c in cols},"sha256":hashlib.sha256(raw).hexdigest(),"note":"Imax/rated, same unit A; screening only, not a dispatch or technical conclusion."}
+    groups=Counter(str(x[5]) or "(trong)" for x in valid if x[6]=="Kiem tra")
+    priority=sorted((x for x in valid if x[6]=="Kiem tra"),key=lambda x:(-x[2]/x[3],x[0]))[:20]
+    return valid,invalid,{"duplicate_station_names":sum(v>1 for v in counts.values()),"ownership_counts_top20":dict(ownership.most_common(20)),"at_or_above_rated_by_owner_top20":dict(groups.most_common(20)),"priority_preview":[{"source_row":x[0],"station":x[1],"imax_a":x[2],"rated_a":x[3],"ratio_pct":x[4],"owner":x[5]} for x in priority],"valid_rows":len(valid),"invalid_rows":len(invalid),"at_or_above_rated":sum(x[6]=="Kiem tra" for x in valid),"invalid_row_preview":invalid[:30],"mapped_headers":{str(c):hdr[c] for c in cols},"sha256":hashlib.sha256(raw).hexdigest(),"note":"Imax/rated, same unit A; screening only, not a dispatch or technical conclusion."}
 def write_xlsx(path, rows):
     ET.register_namespace("",NS)
     ws=ET.Element(n("worksheet")); sd=ET.SubElement(ws,n("sheetData"))
