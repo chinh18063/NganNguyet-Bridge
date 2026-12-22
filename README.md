@@ -1,4 +1,4 @@
-# Ngân Nguyệt Bridge 1.4.1 — quản lý cập nhật và phần mềm
+# Ngân Nguyệt Bridge 1.4.2 — quản lý cập nhật và phần mềm
 
 ## Cài đặt lần đầu (Windows 64-bit)
 - Giữ nguyên bản 1.2/1.3; bản 1.4 cài riêng vào %LOCALAPPDATA%\NganNguyetBridge14,
@@ -96,3 +96,10 @@ cryptography ở môi trường test, giả lập phục hồi phiên bản và 
 Chưa chạy trình cài đặt, WinGet, chữ ký RSA bằng .NET, UAC, startup và phục hồi
 trên Windows thực tế. Bản 1.4.1 đã được tải qua HTTPS trong môi trường kiểm thử, xác minh RSA/SHA-256 và stage/replay thành công bằng curl + Python; kết nối trực tiếp không qua proxy và PowerShell .NET trên Windows của chủ nhân vẫn chưa được xác minh.
 Không công bố cài đặt thành công cho đến khi Windows trả health và kiểm tra.
+
+## 1.4.2 — hỗ trợ sàng lọc Imax
+
+- Giao diện hiển thị phiên bản worker chính xác, kể cả trước đăng nhập.
+- `imax_suggest` nhận diện tên cột theo bí danh chính xác trên 20 dòng đầu có dữ liệu mỗi sheet. Trả về ứng viên ánh xạ, không tự chọn khi mơ hồ; người dùng phải xác nhận đơn vị A.
+- `imax_screen` thêm danh sách 20 dòng ưu tiên theo tỷ lệ Imax/định mức và số dòng đạt ngưỡng theo sở hữu. Không kết luận kỹ thuật, không tự thao tác lưới điện.
+- 45 trường hợp kiểm thử Python đạt trên môi trường phát triển; kiểm thử Windows sau kích hoạt vẫn cần thực hiện.
