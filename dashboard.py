@@ -7,7 +7,8 @@ from pathlib import Path
 CSS="""body{font:16px system-ui;background:#f3f5fa;color:#162138;margin:0}main{max-width:850px;margin:40px auto;padding:20px}header{background:#142748;color:#fff;padding:22px 28px;border-radius:14px}section{background:#fff;border:1px solid #dce2eb;border-radius:12px;padding:20px;margin:16px 0}button{background:#1761b0;color:#fff;padding:10px 14px;border:0;border-radius:7px;cursor:pointer;margin:5px}input,select{padding:9px;border:1px solid #b9c6d8;border-radius:6px;width:95%;max-width:460px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eef2f7;padding:14px;border-radius:8px}a{color:#1761b0}label{display:block;margin:10px 0}small{color:#54657b}"""
 def esc(v): return html.escape(str(v),quote=True)
 class Dashboard:
-    def __init__(self, gateway, password, port):
+    def __init__(self, gateway, password, port, version="1.4"):
+        self.version=version
         self.g=gateway; self.password=password; self.origin=f"http://127.0.0.1:{port}"
         self.sessions={}; self.lock=threading.Lock(); self.failed=[]
     def find(self, handler):
@@ -32,7 +33,7 @@ class Dashboard:
             self.sessions[sid]=(csrf,now+7200)
             return sid
     def send(self,h,status,content,cookie=None):
-        page=('<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Ngân Nguyệt Bridge</title><style>'+CSS+'</style><main><header><h1>Ngân Nguyệt Bridge 1.4</h1><p>Điều khiển cục bộ · Windows</p></header>'+content+'</main></html>').encode()
+        page=('<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Ngân Nguyệt Bridge</title><style>'+CSS+'</style><main><header><h1>Ngân Nguyệt Bridge '+esc(self.version)+'</h1><p>Điều khiển cục bộ · Windows</p></header>'+content+'</main></html>').encode()
         h.send_response(status)
         h.send_header("Content-Type","text/html; charset=utf-8")
         h.send_header("Content-Length",str(len(page)))
@@ -55,7 +56,7 @@ class Dashboard:
         xf='<label>Tên tệp Excel<input name="file" placeholder="sample_imax.xlsx" required maxlength="155"></label>'
         mf='<label>Ánh xạ cột (JSON; cột A=1, B=2...)<input name="map" required maxlength="600" placeholder="Xem ví dụ"></label><p><small>Ví dụ: {"sheet":"Imax","header_row":1,"station":1,"imax":2,"rated":3,"owner":4}</small></p>'
         info+='</section><section><h2>Excel / sàng lọc Imax</h2><p>Đọc dữ liệu trước; chỉ dùng Imax và định mức cùng đơn vị A. Không tự thực hiện san tải.</p>'
-        info+=self.form(csrf,"xlsx_profile","Đọc cấu trúc Excel",xf)+self.form(csrf,"imax_screen","Sàng lọc Imax",xf+mf)+self.form(csrf,"write_imax_report","Yêu cầu xuất Excel Imax",xf+mf)
+        info+=self.form(csrf,"xlsx_profile","Đọc cấu trúc Excel",xf)+self.form(csrf,"imax_suggest","Gợi ý ánh xạ cột Imax",xf)+self.form(csrf,"imax_screen","Sàng lọc Imax",xf+mf)+self.form(csrf,"write_imax_report","Yêu cầu xuất Excel Imax",xf+mf)
         info+='</section><section><h2>Trạng thái công việc</h2><form method="post" action="/ui/job"><input type="hidden" name="csrf" value="'+esc(csrf)+'"><label>Mã công việc<input name="id" pattern="[a-f0-9]{32}" required></label><button>Kiểm tra</button></form></section>'
         if result is not None: info='<section><h2>Kết quả</h2><pre>'+esc(json.dumps(result,ensure_ascii=False,indent=2))+'</pre></section>'+info
         self.send(h,200,info,cookie)
@@ -87,13 +88,13 @@ class Dashboard:
             self.g.limit()
             if h.path=="/ui/run":
                 action=f.get("action")
-                if action not in ("health","system_status","services","workspace_inventory","csv_profile","write_csv_report","table_inventory","xlsx_profile","imax_screen","write_imax_report","output_inventory","maintenance_status","check_updates"):
+                if action not in ("health","system_status","services","workspace_inventory","csv_profile","write_csv_report","table_inventory","xlsx_profile","imax_suggest","imax_screen","write_imax_report","output_inventory","maintenance_status","check_updates"):
                     raise ValueError("Action not allowed in dashboard")
                 obj={"action":action}
                 if action in ("csv_profile","write_csv_report"): obj["file"]=f.get("file","")
-                if action in ("xlsx_profile","imax_screen","write_imax_report"):
+                if action in ("xlsx_profile","imax_suggest","imax_screen","write_imax_report"):
                     obj["file"]=f.get("file","")
-                    if action!="xlsx_profile": obj["map"]=json.loads(f.get("map","{}"))
+                    if action not in ("xlsx_profile","imax_suggest"): obj["map"]=json.loads(f.get("map","{}"))
                 _,res=self.g.submit(obj)
             elif h.path=="/ui/job":
                 res=self.g.get(f.get("id",""))
