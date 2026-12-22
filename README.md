@@ -1,4 +1,4 @@
-# Ngân Nguyệt Bridge 1.4 — quản lý cập nhật và phần mềm
+# Ngân Nguyệt Bridge 1.4.1 — quản lý cập nhật và phần mềm
 
 ## Cài đặt lần đầu (Windows 64-bit)
 - Giữ nguyên bản 1.2/1.3; bản 1.4 cài riêng vào %LOCALAPPDATA%\NganNguyetBridge14,
@@ -31,9 +31,7 @@ trong phiên bản này. Không cho AI cung cấp URL, file thực thi hoặc l�
 
 ## Cơ chế tự kiểm tra và tải cập nhật Bridge
 
-Mặc định TẮT vì chưa có kho phát hành HTTPS và khóa công khai tin cậy.
-Chủ nhân/đơn vị quản trị cần chọn máy chủ phát hành thực sự, bảo vệ khóa ký,
-và cấu hình release-policy.json tại máy lần đầu. Không bật qua dashboard:
+Các bản cài mới từ kho này có cấu hình kênh phát hành HTTPS và khóa công khai đã ghim. Các bản cài 1.4.0 trước đó cần thiết lập release-policy.json một lần, sau khi xác minh fingerprint độc lập. Không bật qua dashboard:
 
     {
       "enabled": false,
@@ -55,8 +53,7 @@ downgrade/replay và ZIP có đường dẫn/file lạ. Tải vào updates/X.Y.Z
 trước khi người dùng duyệt. Bản cập nhật chỉ được phép thay 7 file ứng dụng
 (bridge.py, dashboard.py, file_tasks.py, excel_tasks.py, win_token.py, scripts/status.ps1,
 scripts/demo.ps1). Không update manager/updater, không ghi đè dữ liệu/khóa/chính sách.
-Bắt buộc có quản trị nguồn phát hành để cung cấp các bản mới; không có kho phát hành
-thật được tạo hoặc cấu hình trong gói này.
+Kênh sản xuất: https://raw.githubusercontent.com/chinh18063/NganNguyet-Bridge/main/release/manifest.json. Không dùng tests/https-fixture làm kênh sản xuất.
 
 Tại MAINTENANCE.cmd, mục Apply staged signed update: xem version/hash/size, gõ
 UPDATE nếu đồng ý. Manager kiểm tra lại chữ ký và bytes, giải nén vào phiên bản riêng,
@@ -70,13 +67,12 @@ không ghi đè; quản trị viên phải kiểm tra/chuyển nó ra thư mục
 
 ## Dành cho người phát hành (KHÔNG chạy trên máy người sử dụng)
 
-release_builder.py cần thư viện cryptography ở máy phát hành. Tạo/giữ khóa riêng
-RSA >=2048 tại kho khóa offline; không gửi khóa riêng vào ChatGPT hay gói ZIP.
+release_builder.py cần thư viện cryptography ở máy phát hành. Khóa riêng RSA 3072 được lưu trong GitHub Actions Secret BRIDGE_SIGNING_KEY_PEM do chủ kho phê duyệt; không lưu trong mã nguồn hoặc gói ZIP. Workflow publish.yml chạy thủ công, verify_only mặc định bật; chỉ phát hành khi tắt verify_only, tăng version và kiểm thử đạt.
 Ví dụ: python release_builder.py <source> 1.4.1 <new-output-dir> <private-key.pem>
 Nguồn bridge.py cần VERSION="1.4.1" và giữ tương thích schema 1. Upload manifest,
 signature và ZIP sang kho HTTPS; chuyển public-key.xml riêng qua kênh tin cậy và
 kiểm tra fingerprint ngoài băng. Máy phát hành phải có quy trình kiểm tra mã/
-ký phát hành. Gói này không chứa khóa riêng hay khóa công khai mặc định.
+ký phát hành. Installer trong kho này có khóa công khai được ghim, không chứa khóa riêng.
 
 ## Thực hiện tác vụ dữ liệu (giữ từ v1.3)
 
@@ -98,5 +94,5 @@ ký phát hành. Gói này không chứa khóa riêng hay khóa công khai mặc
 TEST-RESULTS.txt ghi bài kiểm thử trên Linux; có kiểm tra chữ ký thật bằng thư viện
 cryptography ở môi trường test, giả lập phục hồi phiên bản và kiểm tra gateway.
 Chưa chạy trình cài đặt, WinGet, chữ ký RSA bằng .NET, UAC, startup và phục hồi
-trên Windows thực tế. Chưa có nguồn phát hành trực tuyến nên chưa tải bản thật.
+trên Windows thực tế. Bản 1.4.1 đã được tải qua HTTPS trong môi trường kiểm thử, xác minh RSA/SHA-256 và stage/replay thành công bằng curl + Python; kết nối trực tiếp không qua proxy và PowerShell .NET trên Windows của chủ nhân vẫn chưa được xác minh.
 Không công bố cài đặt thành công cho đến khi Windows trả health và kiểm tra.
