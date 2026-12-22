@@ -8,11 +8,11 @@ CSS="""body{font:16px system-ui;background:#f3f5fa;color:#162138;margin:0}main{m
 def esc(v): return html.escape(str(v),quote=True)
 class Dashboard:
     SESSION_TTL=8*3600
-    def __init__(self, gateway, password, port, version="1.4", session_file=None, clock=time.time, maintenance=None):
+    def __init__(self, gateway, password, port, version="1.4", session_file=None, clock=time.time, maintenance=None, software_permission=None):
         self.version=version
         self.g=gateway; self.password=password; self.origin=f"http://127.0.0.1:{port}"
         self.session_file=Path(session_file) if session_file else None
-        self.clock=clock;self.maintenance=maintenance
+        self.clock=clock;self.maintenance=maintenance;self.software_permission=software_permission
         self.lock=threading.Lock(); self.failed=[];self.sessions=self.load_sessions()
     def mac(self, context, value):
         return hmac.digest(self.password.encode(),context+b"\0"+value,"sha256").hex()
@@ -94,6 +94,10 @@ class Dashboard:
         info='<section><h2>Điều khiển</h2><p>Không có lệnh shell tùy ý. Tác vụ ghi cần chủ nhân duyệt riêng bằng CLI.</p>'
         for a,l in [("health","Kiểm tra Bridge"),("system_status","Kiểm tra máy"),("services","Kiểm tra dịch vụ"),("workspace_inventory","Liệt kê CSV"),("table_inventory","Liệt kê Excel/CSV"),("output_inventory","Liệt kê kết quả"),("maintenance_status","Trạng thái cập nhật"),("check_updates","Kiểm tra bản cập nhật")]:
             info+=self.form(csrf,a,l)
+        info+='</section><section><h2>Bảo trì phần mềm</h2><p>Kiểm kê và bổ sung gói thiếu theo quyền được cấp một lần tại Windows; không tự nâng cấp hoặc chạy lệnh tùy ý.</p>'
+        for a,l in [("maintenance_inventory","Kiểm kê phần mềm và dịch vụ"),("maintenance_reconcile","Bổ sung phần mềm thiếu"),("maintenance_jobs","Trạng thái bảo trì")]:info+=self.form(csrf,a,l)
+        if self.software_permission:
+            for a,l in [("software_authorize","Yêu cầu cấp quyền bảo trì tại Windows"),("software_policy_status","Trạng thái cấp quyền"),("software_revoke","Thu hồi quyền bảo trì")]:info+=self.form(csrf,a,l)
         info+='</section><section><h2>Xử lý dữ liệu</h2><p>Đặt CSV UTF-8 vào data/inbox trong thư mục cài đặt.</p>'
         field='<label>Tên tệp CSV<input name="file" placeholder="sample.csv" required maxlength="164"></label>'
         info+=self.form(csrf,"csv_profile","Thống kê CSV",field)+self.form(csrf,"write_csv_report","Yêu cầu tạo báo cáo Word",field)
@@ -141,11 +145,15 @@ class Dashboard:
             self.g.limit()
             if h.path=="/ui/run":
                 action=f.get("action")
+                if action in ("software_authorize","software_policy_status","software_revoke") and self.software_permission:
+                    if set(f)!={"action","csrf"}:raise ValueError("Unexpected fields")
+                    method={"software_authorize":self.software_permission.request,"software_policy_status":self.software_permission.status,"software_revoke":self.software_permission.revoke}[action]
+                    self.home(h,csrf,method());return
                 if action in ("request_setup","setup_status") and self.maintenance:
                     if set(f)!={"action","csrf"}:raise ValueError("Unexpected fields")
                     res=self.maintenance.request() if action=="request_setup" else self.maintenance.status()
                     self.home(h,csrf,res);return
-                if action not in ("health","system_status","services","workspace_inventory","csv_profile","write_csv_report","table_inventory","xlsx_profile","imax_suggest","imax_screen","write_imax_report","output_inventory","maintenance_status","check_updates","integration_status","rag_demo","rag_ask","playwright_smoke"):
+                if action not in ("health","system_status","services","workspace_inventory","csv_profile","write_csv_report","table_inventory","xlsx_profile","imax_suggest","imax_screen","write_imax_report","output_inventory","maintenance_status","check_updates","integration_status","rag_demo","rag_ask","playwright_smoke","maintenance_inventory","maintenance_jobs","maintenance_reconcile"):
                     raise ValueError("Action not allowed in dashboard")
                 obj={"action":action}
                 if action=="rag_ask":obj["prompt"]=f.get("prompt","")

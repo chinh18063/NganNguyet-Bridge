@@ -1,7 +1,7 @@
 """One-time initial installation. Separate from existing Bridge installations."""
 import os, pathlib, shutil, subprocess, sys, webbrowser
 import updater, win_token
-VERSION="1.4.2"
+VERSION="1.5.0"
 
 def main():
     if os.name!="nt" or not win_token.safe():raise RuntimeError("Normal Windows user required")

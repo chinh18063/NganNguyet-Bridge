@@ -1,6 +1,7 @@
 """Local-only capability gateway. Python 3.10+, standard library."""
 import argparse
 import ctypes
+import contextlib
 import datetime as dt
 import hmac
 import http.client
@@ -11,6 +12,10 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
+import sqlite3
+import stat
+import uuid
 import socket
 import subprocess
 import sys
@@ -20,16 +25,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("NN_DATA_DIR", str(BASE / "data")))
-VERSION = "1.4.4"
+VERSION = "1.5.0"
 HOST = "127.0.0.1"
 PORT = 8768
 MAX_BODY = 32768
 MAX_RESPONSE = 1024 * 1024
 TTL = 300
 MODELS = ("qwen3:14b", "qwen2.5-coder:14b", "qwen3.5:9b", "qwen3:8b")
-READ = ("health", "system_status", "services", "ollama_models", "ollama_ask", "workspace_inventory", "csv_profile", "table_inventory", "xlsx_profile", "imax_suggest", "imax_screen", "output_inventory", "maintenance_status", "check_updates", "integration_status", "rag_demo", "rag_ask", "playwright_smoke")
+READ = ("health", "system_status", "services", "ollama_models", "ollama_ask", "workspace_inventory", "csv_profile", "table_inventory", "xlsx_profile", "imax_suggest", "imax_screen", "output_inventory", "maintenance_status", "check_updates", "integration_status", "rag_demo", "rag_ask", "playwright_smoke", "maintenance_inventory", "maintenance_jobs")
 APPROVE = ("write_demo_report", "write_csv_report", "write_imax_report")
-ACTIONS = READ + APPROVE
+SCOPED = ("maintenance_reconcile",)
+ACTIONS = READ + APPROVE + SCOPED
+MAINT = None
 LOG = logging.getLogger("bridge")
 
 class Fault(Exception):
@@ -258,7 +265,7 @@ class IntegrationSetup:
         with self.g.lock:return json.loads(json.dumps(self.state))
     def request(self):
         with self.g.lock:
-            if self.g.closing or self.g.local_setup_busy:return {"state":"busy"}
+            if self.g.closing or self.g.local_setup_busy or (MAINT is not None and MAINT.busy()):return {"state":"busy"}
             self.g.local_setup_busy=True;self.state={"state":"waiting_local_approval"}
         audit("integration_setup_requested")
         threading.Thread(target=self.run,daemon=True).start()
@@ -288,8 +295,273 @@ class IntegrationSetup:
         finally:
             with self.g.lock:self.g.local_setup_busy=False
 
+# Restricted user-scope software maintenance (schema 1 application code).
+MAINT_PACKAGES = {"git":"Git.Git", "python":"Python.Python.3.13", "ollama":"Ollama.Ollama"}
+MAINT_NOT_FOUND = 0x8A150014
+MAINT_ALLOWED = tuple(MAINT_PACKAGES)
+MAINT_PORTS = {"bridge":8768, "pmis_worker":8769, "agent2":8770, "ollama":11434, "n8n":5678}
+MAINT_POLICY_NAME = "software-maintenance-policy.json"
+
+def _maintenance_now(): return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+def _maintenance_plain(p: Path, directory=False):
+    info=p.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info,"st_file_attributes",0)&0x400:
+        raise ValueError("Unexpected link or reparse point")
+    if not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)):
+        raise ValueError("Unexpected file type")
+    return p
+
+def maintenance_policy(data):
+    """Default deny. Grant requires an explicit local Windows approval; UI may revoke."""
+    try:
+        p=_maintenance_plain(Path(data)/MAINT_POLICY_NAME)
+    except FileNotFoundError:
+        return {"enabled":False,"packages":[],"accept_vendor_terms":False}
+    if p.stat().st_size>4096: raise ValueError("Policy too large")
+    def unique(pairs):
+        out={}
+        for k,v in pairs:
+            if k in out: raise ValueError("Duplicate policy field")
+            out[k]=v
+        return out
+    obj=json.loads(p.read_text(encoding="utf-8-sig"),object_pairs_hook=unique)
+    if (not isinstance(obj,dict) or set(obj)!={"enabled","packages","accept_vendor_terms"}
+        or type(obj["enabled"]) is not bool or type(obj["accept_vendor_terms"]) is not bool
+        or not isinstance(obj["packages"],list) or len(obj["packages"])>len(MAINT_ALLOWED)
+        or any(type(x) is not str or x not in MAINT_ALLOWED for x in obj["packages"])
+        or len(set(obj["packages"]))!=len(obj["packages"])):
+        raise ValueError("Invalid maintenance policy")
+    return obj
+
+def save_maintenance_policy(data, packages, enable, agree, ask=input, display=True):
+    """Persist narrow policy after an explicit decision; never grant from HTTP parameters."""
+    import tempfile
+    data=_maintenance_plain(Path(data),True)
+    if type(enable) is not bool or type(agree) is not bool or any(p not in MAINT_ALLOWED for p in packages):
+        raise ValueError("Invalid local policy")
+    p=data/MAINT_POLICY_NAME
+    current=None
+    if p.exists() or p.is_symlink():
+        current=_maintenance_plain(p).read_bytes()
+    obj={"enabled":enable,"packages":sorted(set(packages)) if enable else [],
+         "accept_vendor_terms":agree if enable else False}
+    if display: print(json.dumps(obj,indent=2))
+    if ask("Authorize these fixed user-scope WinGet packages? Type AUTHORIZE: " if enable else "Revoke maintenance? Type REVOKE: ") != ("AUTHORIZE" if enable else "REVOKE"):
+        return {"state":"cancelled"}
+    fd,tmp=tempfile.mkstemp(prefix=".nn-policy-",dir=data)
+    try:
+        with os.fdopen(fd,"wb") as f:
+            f.write(json.dumps(obj,indent=2).encode());f.flush();os.fsync(f.fileno())
+        actual=_maintenance_plain(p).read_bytes() if p.exists() or p.is_symlink() else None
+        if actual!=current:raise RuntimeError("Policy changed")
+        os.replace(tmp,p)
+    finally:Path(tmp).unlink(missing_ok=True)
+    return obj
+
+class WindowsBackend:
+    def __init__(self): self.supported=os.name=="nt"
+    def winget(self):
+        if not self.supported:raise RuntimeError("WINDOWS_REQUIRED")
+        # Same trusted registered App Installer alias as original Bridge.
+        exe=Path(os.environ["LOCALAPPDATA"])/"Microsoft"/"WindowsApps"/"winget.exe"
+        if not exe.is_file():raise RuntimeError("WINGET_UNAVAILABLE")
+        return str(exe)
+    def _run(self,args,timeout):
+        flags=getattr(subprocess,"CREATE_NO_WINDOW",0)
+        return subprocess.run(args,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                              timeout=timeout,creationflags=flags,shell=False).returncode & 0xffffffff
+    def command(self,package,op,agree=False):
+        if package not in MAINT_PACKAGES or op not in {"list","show","install"}:raise ValueError("Unsupported operation")
+        args=[self.winget(),op,"--id",MAINT_PACKAGES[package],"--exact","--source","winget","--disable-interactivity"]
+        if op=="install":
+            args+=["--scope","user","--architecture","x64","--silent","--no-upgrade"]
+            if agree: args+=["--accept-package-agreements","--accept-source-agreements"]
+        return args
+    def listed(self,package):
+        rc=self._run(self.command(package,"list"),90)
+        if rc==0:return "present",rc
+        if rc==MAINT_NOT_FOUND:return "missing",rc
+        return "unknown",rc
+    def show(self,package):
+        return self._run(self.command(package,"show"),90)
+    def install(self,package,agree):
+        return self._run(self.command(package,"install",agree),900)
+    def executable_present(self,package):
+        if package=="python":return sys.version_info>=(3,13)
+        if package in ("git","ollama"):
+            if shutil.which(package):return True
+            local=Path(os.environ.get("LOCALAPPDATA",""))
+            candidates={"git":[local/"Programs/Git/cmd/git.exe"],
+                        "ollama":[local/"Programs/Ollama/ollama.exe"]}[package]
+            return any(p.is_file() for p in candidates)
+        return False
+
+class Maintenance:
+    def __init__(self,data,backend=None,gateway=None):
+        self.data=Path(data)
+        self.backend=backend or WindowsBackend()
+        self.gateway=gateway
+        _maintenance_plain(self.data,True)
+        self.root=self.data/"maintenance-v2"
+        self.root.mkdir(exist_ok=True);_maintenance_plain(self.root,True)
+        self.db=self.root/"jobs.sqlite"
+        if self.db.exists() or self.db.is_symlink():_maintenance_plain(self.db)
+        self.guard=threading.RLock()
+        self.worker=None
+        self.closing=False
+        with self._db() as cx:
+            cx.execute("CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,package TEXT NOT NULL,state TEXT NOT NULL,phase TEXT NOT NULL,code INTEGER,updated TEXT NOT NULL)")
+            cx.execute("UPDATE jobs SET state='interrupted',phase='restart_recheck',updated=? WHERE state IN ('queued','running')",(_maintenance_now(),))
+    @contextlib.contextmanager
+    def _db(self):
+        c=sqlite3.connect(self.db,timeout=10)
+        c.row_factory=sqlite3.Row
+        try:
+            with c: yield c
+        finally:c.close()
+    def _state(self,jid,state,phase,code=None):
+        with self._db() as cx:
+            cx.execute("UPDATE jobs SET state=?,phase=?,code=?,updated=? WHERE id=?",(state,phase,code,_maintenance_now(),jid))
+            # Bounded history; active tasks never pruned.
+            cx.execute("DELETE FROM jobs WHERE id NOT IN (SELECT id FROM jobs ORDER BY rowid DESC LIMIT 200) AND state NOT IN ('queued','running')")
+    def snapshot(self):
+        with self._db() as cx:
+            jobs=[dict(r) for r in cx.execute("SELECT id,package,state,phase,code,updated FROM jobs ORDER BY rowid DESC LIMIT 60")]
+        for job in jobs:
+            if job["code"] is not None:job["code_hex"]="0x%08X"%(job["code"]&0xffffffff)
+        try:p=maintenance_policy(self.data)
+        except (ValueError,OSError):p={"enabled":False,"packages":[],"invalid_policy":True}
+        return {"policy":p,"catalog":MAINT_PACKAGES,"jobs":jobs,"running":bool(self.worker and self.worker.is_alive()),"closing":self.closing,
+                "mode":"user_scope_only"}
+    def inventory(self):
+        result={"platform":sys.platform,"python":sys.version.split()[0],
+                "software":{p:{"executable_present":self.backend.executable_present(p)} for p in MAINT_ALLOWED},"services":{}}
+        for name,port in MAINT_PORTS.items():
+            try:
+                with socket.create_connection(("127.0.0.1",port),timeout=.35):reachable=True
+            except OSError:reachable=False
+            result["services"][name]={"port":port,"reachable":reachable}
+        # Availability is not an authenticated service or PMIS session check.
+        result["note"]="Loopback reachability only; no credentials inspected."
+        try:self.backend.winget();result["winget"]=True
+        except (OSError,RuntimeError):result["winget"]=False
+        return result
+    def reconcile(self):
+        with self.guard:
+            if self.closing:return {"state":"closing"}
+            if self.worker and self.worker.is_alive():return {"state":"already_running"}
+            p=maintenance_policy(self.data)
+            if not p["enabled"] or not p["packages"]:return {"state":"policy_required"}
+            if not self.backend.supported:return {"state":"windows_required"}
+            items=[]
+            with self._db() as cx:
+                for package in p["packages"]:
+                    jid=uuid.uuid4().hex
+                    cx.execute("INSERT INTO jobs VALUES(?,?, 'queued','inventory',NULL,?)",(jid,package,_maintenance_now()))
+                    items.append((jid,package))
+            self.worker=threading.Thread(target=self._work,args=(items,),daemon=True,name="NN-maintenance")
+            self.worker.start()
+            return {"state":"queued","count":len(items),"ids":[i[0] for i in items]}
+    def _work(self,items):
+        for jid,package in items:
+            try:
+                self._state(jid,"running","inventory")
+                p=maintenance_policy(self.data)
+                if not p["enabled"] or package not in p["packages"]:
+                    self._state(jid,"blocked","policy_revoked");continue
+                if self.backend.executable_present(package):
+                    self._state(jid,"completed","already_present");continue
+                check,code=self.backend.listed(package)
+                if check=="present":self._state(jid,"completed","already_listed",code);continue
+                if check!="missing":self._state(jid,"blocked","inventory_indeterminate",code);continue
+                self._state(jid,"running","verify_catalog")
+                rc=self.backend.show(package)
+                if rc:self._state(jid,"blocked","catalog_unavailable",rc);continue
+                p=maintenance_policy(self.data)
+                if not p["enabled"] or package not in p["packages"]:
+                    self._state(jid,"blocked","policy_revoked");continue
+                if not p["accept_vendor_terms"]:
+                    # No repeated UI prompt or license autoaccept outside local authorization.
+                    self._state(jid,"blocked","vendor_terms_not_preauthorized");continue
+                self._state(jid,"running","winget_install")
+                rc=self.backend.install(package,p["accept_vendor_terms"])
+                if rc:self._state(jid,"failed","installer_failed",rc);continue
+                self._state(jid,"running","verify_install")
+                status,code=self.backend.listed(package)
+                self._state(jid,"completed" if status=="present" else "blocked","verified" if status=="present" else "verification_indeterminate",code)
+            except subprocess.TimeoutExpired:self._state(jid,"blocked","timeout_recheck_required")
+            except (OSError,RuntimeError,ValueError):self._state(jid,"failed","local_task_error")
+            except Exception:self._state(jid,"failed","unexpected_task_error")
+    def busy(self):
+        with self.guard:return bool(self.worker and self.worker.is_alive())
+    def prevent_shutdown(self):
+        with self.guard:
+            if self.worker and self.worker.is_alive():return False
+            self.closing=True
+            return True
+
+
+def reconcile_maintenance():
+    if MAINT is None:raise Fault(503,"Maintenance not initialized")
+    g=MAINT.gateway
+    if g is None:return MAINT.reconcile()
+    with g.lock:
+        if g.closing or g.local_setup_busy:return {"state":"busy"}
+        return MAINT.reconcile()
+
+def native_maintenance_approval():
+    verify_worker()
+    if os.name!="nt":return False
+    message=("Authorize recurring checks and installation IF MISSING of Git.Git, Python.Python.3.13 "
+             "and Ollama.Ollama via official WinGet user-scope packages only?\n\n"
+             "No upgrades, administrator rights, remote shell or arbitrary packages. "
+             "This also authorizes WinGet package/source agreement flags for these packages. "
+             "Click Yes only after reviewing the applicable vendor terms and only if you want this standing permission. "
+             "You can revoke it at any time. Default: No.")
+    return ctypes.windll.user32.MessageBoxW(None,message,"NganNguyet Bridge - recurring maintenance permission",0x4|0x20|0x100|0x10000)==6
+
+class MaintenancePermission:
+    def __init__(self,gateway,maintenance,approve=native_maintenance_approval):
+        self.g=gateway;self.maintenance=maintenance;self.approve=approve
+        self.state={"state":"not_requested"}
+    def status(self):
+        with self.g.lock:return dict(self.state)
+    def request(self):
+        with self.g.lock:
+            if self.g.closing or self.g.local_setup_busy or self.maintenance.busy():return {"state":"busy"}
+            self.g.local_setup_busy=True;self.state={"state":"waiting_local_approval"}
+        threading.Thread(target=self.run,daemon=True,name="NN-maintenance-permission").start()
+        return {"state":"waiting_local_approval","note":"The native Windows dialog is the only approval."}
+    def run(self):
+        try:
+            if not self.approve():
+                with self.g.lock:self.state={"state":"cancelled"}
+                return
+            result=save_maintenance_policy(self.maintenance.data,MAINT_ALLOWED,True,True,ask=lambda _:"AUTHORIZE",display=False)
+            with self.g.lock:
+                self.state={"state":"authorized","policy":result}
+                if not self.g.closing:self.state["reconcile"]=self.maintenance.reconcile()
+            audit("maintenance_policy_native_authorized")
+        except Exception:
+            with self.g.lock:self.state={"state":"failed"}
+            audit("maintenance_policy_native_failed")
+        finally:
+            with self.g.lock:self.g.local_setup_busy=False
+    def revoke(self):
+        with self.g.lock:
+            if self.g.local_setup_busy:return {"state":"busy"}
+            result=save_maintenance_policy(self.maintenance.data,[],False,False,ask=lambda _:"REVOKE",display=False)
+            self.state={"state":"revoked"}
+            audit("maintenance_policy_revoked")
+            return {**self.state,"note":"Any already-running installer may finish; later jobs recheck policy."}
+
 def execute(obj):
     action = obj["action"]
+    if action in ("maintenance_inventory","maintenance_jobs","maintenance_reconcile"):
+        if MAINT is None:raise Fault(503,"Maintenance not initialized")
+        if action=="maintenance_inventory":return MAINT.inventory()
+        if action=="maintenance_jobs":return MAINT.snapshot()
+        return reconcile_maintenance()
     if action=="integration_status":return integration_status()
     if action in ("rag_demo","rag_ask"):
         try:return rag_task(obj)
@@ -497,6 +769,7 @@ class Handler(BaseHTTPRequestHandler):
             with g.lock:
                 g.clean()
                 if g.local_setup_busy or any(j["state"] in ("pending","running") for j in g.jobs.values()):raise Fault(409,"Pending or running approval work")
+                if MAINT is not None and not MAINT.prevent_shutdown():raise Fault(409,"Maintenance running; wait for safe completion")
                 g.closing=True
             audit("local_stop_requested")
             return 200, {"state": "stopping"}
@@ -571,12 +844,15 @@ def show(value):
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
 def main():
+    global MAINT
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
     for cmd in ("init", "serve", "pending", "client-key", "n8n-key", "ui-key", "push-status", "stop", "setup-playwright", "setup-pad", "playwright-probe", "init-knowledge"):
         sub.add_parser(cmd)
+    allow=sub.add_parser("maintenance-authorize");allow.add_argument("packages",nargs="+",choices=MAINT_ALLOWED);allow.add_argument("--accept-vendor-terms",action="store_true")
+    sub.add_parser("maintenance-revoke")
     pad=sub.add_parser("pad-run");pad.add_argument("workflow_id")
     a = sub.add_parser("run")
     a.add_argument("action", choices=ACTIONS)
@@ -588,7 +864,12 @@ def main():
         a = sub.add_parser(cmd)
         a.add_argument("id")
     args = p.parse_args()
-    if args.cmd=="playwright-probe":
+    if args.cmd in ("maintenance-authorize","maintenance-revoke"):
+        verify_worker()
+        if os.name!="nt" or not sys.stdin.isatty():raise RuntimeError("Local Windows terminal required")
+        enabled=args.cmd=="maintenance-authorize"
+        show(save_maintenance_policy(DATA,args.packages if enabled else [],enabled,args.accept_vendor_terms if enabled else False))
+    elif args.cmd=="playwright-probe":
         show(playwright_probe())
     elif args.cmd=="pad-run":
         verify_worker()
@@ -622,8 +903,13 @@ def main():
         setup_log()
         with Server(Gateway(key("client"), key("approval"))) as server:
             from dashboard import Dashboard
-            server.dashboard=Dashboard(server.gateway,key("ui"),PORT,VERSION,DATA/"ui-sessions.json",maintenance=IntegrationSetup(server.gateway))
+            try:MAINT=Maintenance(DATA,gateway=server.gateway)
+            except (OSError,ValueError,sqlite3.Error):audit("software_maintenance_unavailable")
+            server.dashboard=Dashboard(server.gateway,key("ui"),PORT,VERSION,DATA/"ui-sessions.json",maintenance=IntegrationSetup(server.gateway),software_permission=MaintenancePermission(server.gateway,MAINT) if MAINT else None)
             audit("server_started", port=PORT, worker_token=worker_status())
+            if os.name=="nt" and MAINT is not None:
+                try:reconcile_maintenance()
+                except (OSError,ValueError):audit("maintenance_policy_invalid")
             def periodic():
                 while True:
                     try:

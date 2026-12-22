@@ -118,3 +118,26 @@ Không công bố cài đặt thành công cho đến khi Windows trả health v
 - Sau khi kích hoạt 1.4.4 cần đăng nhập lần cuối để tạo định dạng phiên mới. Phiên mới có hạn tuyệt đối 8 giờ, tồn tại qua khởi động lại và bản cập nhật nếu không đổi khóa UI. Tệp data/ui-sessions.json chứa chỉ HMAC của session ID, hạn dùng và chữ ký kiểm tra toàn vẹn; không chứa cookie hay mật khẩu. Nút Đăng xuất thu hồi phiên; đổi khóa UI làm toàn bộ phiên cũ vô hiệu. Không phục hồi các phiên RAM từ 1.4.3.
 - Dashboard có nút Yêu cầu cài công cụ và Tiến độ cài đặt. Nút yêu cầu chỉ mở hộp thoại xác nhận tại desktop Windows, mặc định Không. Nó không tự phê duyệt, không nhận lệnh/tên gói/URL tùy ý. Sau khi chủ nhân bấm Yes trên Windows, Bridge chạy cài Playwright cố định nếu probe chưa đạt, rồi PAD nếu chưa phát hiện giao thức. PAD có thể cần UAC, EULA, đăng nhập và tạo flow riêng. Tác vụ chạy nền, trạng thái có thể đọc từ dashboard; một tác vụ cùng lúc. Không mở cổng hay thêm API phê duyệt.
 - Kích hoạt bản ký vẫn phải qua manager.py apply (UPDATE). Luồng mới không tìm cách vượt qua bước này. Các thử nghiệm tự động kiểm tra phiên khởi động lại và logic duyệt; cần kiểm tra hộp thoại, trình cài thực và PAD flow trên Windows.
+
+## 1.5.0 — Bảo trì phần mềm theo phạm vi được cấp phép
+
+- Hợp nhất đúng nguồn phát hành 1.4.4. Giữ nguyên khóa UI/client, session 8 giờ,
+  kho RAG, Playwright, PAD, dữ liệu/worker PMIS, manager schema 1 và bộ xác thực RSA.
+- Dashboard: kiểm kê Python, Git, Ollama, WinGet và kiểm tra cổng localhost
+  Bridge/PMIS Worker/Agent2/Ollama/n8n. Cổng mở chỉ chứng minh khả năng kết nối,
+  không chứng minh phiên PMIS hợp lệ hoặc thiết bị đã được tạo.
+- Chỉ ba gói WinGet cố định: Git.Git, Python.Python.3.13, Ollama.Ollama. Chỉ
+  cài nếu chắc chắn thiếu, user-scope x64, không nâng cấp, không chạy shell tùy ý.
+  Native Windows dialog cấp quyền một lần; mặc định từ chối. Không tự động chấp
+  thuận điều khoản nhà cung cấp khi chưa được cấp quyền rõ ràng. Có thể thu hồi
+  quyền ở dashboard; installer đang chạy có thể hoàn tất, tác vụ sau kiểm tra lại.
+- Sau khi cấp quyền, Bridge tự kiểm tra khi khởi động hoặc khi gọi
+  maintenance_reconcile (API đã xác thực hoặc dashboard). Hàng đợi nối tiếp,
+  mã lỗi, kiểm kê trước/sau, lưu lịch sử SQLite trong data/maintenance-v2.
+  Không báo đã cài khi chưa kiểm chứng. Lỗi bất định dừng riêng gói đó.
+- Playwright và PAD vẫn dùng luồng phê duyệt Windows hiện hành. Không tự cài
+  Docker/n8n/PAD yêu cầu quyền quản trị, không thay đổi firewall, cổng ngoài,
+  khóa hoặc chính sách ký. Không thêm chức năng điều khiển vật lý thiết bị điện.
+- Bản phát hành dùng nguyên bảy tệp trong allowlist schema 1; kích hoạt vẫn
+  phải có xác nhận UPDATE tại manager trên Windows. Các kiểm thử được thực hiện
+  bằng Python và backend WinGet giả lập, cần xác minh thực tế trên máy Windows.
