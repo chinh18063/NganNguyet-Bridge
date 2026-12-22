@@ -20,14 +20,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("NN_DATA_DIR", str(BASE / "data")))
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 HOST = "127.0.0.1"
 PORT = 8768
 MAX_BODY = 32768
 MAX_RESPONSE = 1024 * 1024
 TTL = 300
 MODELS = ("qwen3:14b", "qwen2.5-coder:14b", "qwen3.5:9b", "qwen3:8b")
-READ = ("health", "system_status", "services", "ollama_models", "ollama_ask", "workspace_inventory", "csv_profile", "table_inventory", "xlsx_profile", "imax_screen", "output_inventory", "maintenance_status", "check_updates")
+READ = ("health", "system_status", "services", "ollama_models", "ollama_ask", "workspace_inventory", "csv_profile", "table_inventory", "xlsx_profile", "imax_suggest", "imax_screen", "output_inventory", "maintenance_status", "check_updates")
 APPROVE = ("write_demo_report", "write_csv_report", "write_imax_report")
 ACTIONS = READ + APPROVE
 LOG = logging.getLogger("bridge")
@@ -97,9 +97,9 @@ def validate(obj):
         from file_tasks import NAME
         if set(obj)!={"action","file"} or not isinstance(obj["file"],str) or not NAME.fullmatch(obj["file"]) or obj["file"].startswith("."):
             raise Fault(400,"Only a CSV file name in inbox is accepted")
-    elif action in ("xlsx_profile","imax_screen","write_imax_report"):
+    elif action in ("xlsx_profile","imax_suggest","imax_screen","write_imax_report"):
         import excel_tasks as et
-        expected={"action","file"} if action=="xlsx_profile" else {"action","file","map"}
+        expected={"action","file"} if action in ("xlsx_profile","imax_suggest") else {"action","file","map"}
         if set(obj)!=expected or not et.valid_name(obj.get("file")):
             raise Fault(400,"Only XLSX filename is accepted")
         if "map" in obj:
@@ -181,13 +181,14 @@ def execute(obj):
             return ft.report(DATA/"inbox",DATA/"output",obj["file"],obj["sha256"])
         except (ValueError,OSError,UnicodeError) as exc:
             raise Fault(400,"CSV task rejected: "+str(exc)) from exc
-    if action in ("table_inventory","output_inventory","xlsx_profile","imax_screen","write_imax_report"):
+    if action in ("table_inventory","output_inventory","xlsx_profile","imax_suggest","imax_screen","write_imax_report"):
         import excel_tasks as et
         try:
             if action=="table_inventory": return et.inventory(DATA/"inbox",{".xlsx",".csv"})
             if action=="output_inventory": return et.inventory(DATA/"output",{".xlsx",".docx",".txt"})
             raw=et.load(DATA/"inbox",obj["file"])
             if action=="xlsx_profile": return et.profile(raw)
+            if action=="imax_suggest": return et.suggest_mapping(raw)
             if action=="imax_screen": return et.screen(raw,obj["map"])[2]
             return et.report(raw,obj["map"],obj["sha256"],DATA/"output")
         except Exception as exc: raise Fault(400,"Excel task rejected: "+str(exc)[:200]) from exc
@@ -453,7 +454,7 @@ def main():
         setup_log()
         with Server(Gateway(key("client"), key("approval"))) as server:
             from dashboard import Dashboard
-            server.dashboard=Dashboard(server.gateway,key("ui"),PORT)
+            server.dashboard=Dashboard(server.gateway,key("ui"),PORT,VERSION)
             audit("server_started", port=PORT, worker_token=worker_status())
             def periodic():
                 while True:
@@ -475,9 +476,9 @@ def main():
         if args.action == "ollama_ask":
             body.update(model=args.model, prompt=args.prompt)
         if args.action in ("csv_profile","write_csv_report"): body["file"]=args.file
-        if args.action in ("xlsx_profile","imax_screen","write_imax_report"):
+        if args.action in ("xlsx_profile","imax_suggest","imax_screen","write_imax_report"):
             body["file"]=args.file
-            if args.action!="xlsx_profile": body["map"]=json.loads(args.map or "{}")
+            if args.action not in ("xlsx_profile","imax_suggest"): body["map"]=json.loads(args.map or "{}")
         reply=api("/v1/actions", body)
         show(reply)
         if reply.get("state")=="failed":
