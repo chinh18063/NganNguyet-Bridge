@@ -1,7 +1,7 @@
 """One-time initial installation. Separate from existing Bridge installations."""
 import os, pathlib, shutil, subprocess, sys, webbrowser
 import updater, win_token
-VERSION="1.4.0"
+VERSION="1.4.1"
 
 def main():
     if os.name!="nt" or not win_token.safe():raise RuntimeError("Normal Windows user required")
@@ -15,7 +15,7 @@ def main():
     ver=root/"versions"/VERSION;ver.mkdir()
     for name in sorted(updater.FILES):
         dest=ver/name;dest.parent.mkdir(exist_ok=True,parents=True);shutil.copyfile(src/name,dest)
-    updater.write_json(root/"release-policy.json",{"enabled":False,"manifest_url":"","public_key_xml":""})
+    updater.write_json(root/"release-policy.json",{"enabled":True,"manifest_url":"https://raw.githubusercontent.com/chinh18063/NganNguyet-Bridge/main/release/manifest.json","public_key_xml":"<RSAKeyValue><Modulus>wU8G5CaSUtM3mDFDvn/8ZI0g1ACJFM+dj3qxaYJiSYoY+Oh4kieeWXQqpsk8x4M20dfcGRR8Qnq3lSAH6QuliMtS7tad1NVNs5iraTjeLuoka+xoUqZ8VM2iPpycDOldNUkNwp3pJ5SwbX7iiwX3nBGjEaXIivo6tLwFL0L0S2HKoYY7WgGs75zVVps0z/f+nhubNTTRvPP1alXZxhJuyJUxKqGl7L6d9ki3Gy/7mj5283VLK6odhNoet6LpiLEQyFTVO/8Xs0IROSYIwGx+RkKHXoPp68/hOOkoUOvJEBTv3OOIwych9Yta3+Y0f5OylXYWq0lJNCATd7IbRde6uNAiNDthvCd+NsXDYk520az45Iti2xMRnKEtEW441h3Z0kGcy53dT8jH5zwUeDRgH01JOCgVmGinfPXsWw92Pap+QrwgppjmxjP1SKCKTvIsidb19CxLm7x+GGHMJ6K4Z4XxNUFi1Yop2wCcTNWydbmCfarngW4vzDBhwteRBu8x</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>"})
     updater.write_json(root/"active.json",{"version":VERSION})
     python=pathlib.Path(sys.executable).resolve()
     (root/"python-path.txt").write_text(str(python)+"\n",encoding="utf-8")
