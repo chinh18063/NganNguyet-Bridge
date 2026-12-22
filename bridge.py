@@ -1,0 +1,520 @@
+"""Local-only capability gateway. Python 3.10+, standard library."""
+import argparse
+import ctypes
+import datetime as dt
+import hmac
+import http.client
+import json
+import logging
+from logging.handlers import RotatingFileHandler
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BASE = Path(__file__).resolve().parent
+DATA = Path(os.environ.get("NN_DATA_DIR", str(BASE / "data")))
+VERSION = "1.4.0"
+HOST = "127.0.0.1"
+PORT = 8768
+MAX_BODY = 32768
+MAX_RESPONSE = 1024 * 1024
+TTL = 300
+MODELS = ("qwen3:14b", "qwen2.5-coder:14b", "qwen3.5:9b", "qwen3:8b")
+READ = ("health", "system_status", "services", "ollama_models", "ollama_ask", "workspace_inventory", "csv_profile", "table_inventory", "xlsx_profile", "imax_screen", "output_inventory", "maintenance_status", "check_updates")
+APPROVE = ("write_demo_report", "write_csv_report", "write_imax_report")
+ACTIONS = READ + APPROVE
+LOG = logging.getLogger("bridge")
+
+class Fault(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+def is_admin():
+    return os.name == "nt" and bool(ctypes.windll.shell32.IsUserAnAdmin())
+
+def worker_status():
+    if os.name != "nt":
+        return {"platform": "non-Windows test"}
+    from win_token import status
+    return status()
+
+def verify_worker():
+    if os.name == "nt":
+        from win_token import safe
+        if not safe():
+            raise RuntimeError("Refusing to serve with Administrator or high-integrity token")
+
+def init():
+    DATA.mkdir(exist_ok=True)
+    for name in ("client.key", "approval.key", "n8n.key", "ui.key"):
+        p = DATA / name
+        if not p.exists():
+            with p.open("x", encoding="ascii") as f:
+                f.write(secrets.token_urlsafe(32))
+            if os.name != "nt":
+                p.chmod(0o600)
+    for name in ("logs", "output", "inbox"):
+        (DATA / name).mkdir(exist_ok=True)
+
+def key(name):
+    v = (DATA / (name + ".key")).read_text(encoding="ascii").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", v):
+        raise RuntimeError("Invalid key file")
+    return v
+
+def setup_log():
+    LOG.setLevel(logging.INFO)
+    if not LOG.handlers:
+        handler = RotatingFileHandler(DATA / "logs" / "audit.jsonl",
+                                      maxBytes=1024*1024, backupCount=5, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        LOG.addHandler(handler)
+
+def audit(event, **fields):
+    LOG.info(json.dumps(dict(at=dt.datetime.now(dt.timezone.utc).isoformat(),
+                             event=event, **fields), ensure_ascii=False))
+
+def validate(obj):
+    if not isinstance(obj, dict) or set(obj) - {"action", "model", "prompt", "file", "map"}:
+        raise Fault(400, "Invalid fields")
+    action = obj.get("action")
+    if not isinstance(action, str) or action not in ACTIONS:
+        raise Fault(400, "Unknown action")
+    if action == "ollama_ask":
+        if set(obj) != {"action", "model", "prompt"} or obj["model"] not in MODELS:
+            raise Fault(400, "Unsupported model or fields")
+        if not isinstance(obj["prompt"], str) or not 1 <= len(obj["prompt"]) <= 4000:
+            raise Fault(400, "Prompt must contain 1-4000 characters")
+    elif action in ("csv_profile","write_csv_report"):
+        from file_tasks import NAME
+        if set(obj)!={"action","file"} or not isinstance(obj["file"],str) or not NAME.fullmatch(obj["file"]) or obj["file"].startswith("."):
+            raise Fault(400,"Only a CSV file name in inbox is accepted")
+    elif action in ("xlsx_profile","imax_screen","write_imax_report"):
+        import excel_tasks as et
+        expected={"action","file"} if action=="xlsx_profile" else {"action","file","map"}
+        if set(obj)!=expected or not et.valid_name(obj.get("file")):
+            raise Fault(400,"Only XLSX filename is accepted")
+        if "map" in obj:
+            try: et.mapping(obj["map"])
+            except ValueError as exc: raise Fault(400,str(exc)) from exc
+    elif set(obj) != {"action"}:
+        raise Fault(400, "This action accepts no arguments")
+    return action
+
+def local_json(port, path, payload=None, token=None, timeout=15):
+    # No proxy, DNS, redirects or user-supplied URL.
+    conn = http.client.HTTPConnection(HOST, port, timeout=timeout)
+    try:
+        headers = {"Accept": "application/json"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        body = None
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        conn.request("POST" if body is not None else "GET", path, body, headers)
+        r = conn.getresponse()
+        raw = r.read(MAX_RESPONSE+1)
+        if len(raw) > MAX_RESPONSE:
+            raise Fault(502, "Response too large")
+        if not 200 <= r.status < 300:
+            raise Fault(502, "Local service returned HTTP " + str(r.status))
+        return json.loads(raw)
+    finally:
+        conn.close()
+
+def run_ps(script, timeout=35):
+    if os.name != "nt":
+        raise Fault(503, "Windows required")
+    exe = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    # All scripts are shipped with the bridge; never interpolated or generated by clients.
+    result = subprocess.run([str(exe), "-NoLogo", "-NoProfile", "-NonInteractive",
+                             "-ExecutionPolicy", "RemoteSigned", "-File",
+                             str(BASE / "scripts" / script)],
+                            cwd=BASE, stdin=subprocess.DEVNULL, capture_output=True,
+                            timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode:
+        raise Fault(502, "Fixed PowerShell task failed; exit " + str(result.returncode))
+    if len(result.stdout) > MAX_RESPONSE:
+        raise Fault(502, "Task output too large")
+    return json.loads(result.stdout.decode("utf-8-sig"))
+
+def execute(obj):
+    action = obj["action"]
+    if action == "health":
+        return {"bridge": VERSION, "local_only": True, "actions": list(ACTIONS), "worker_token": worker_status()}
+    if action == "system_status":
+        return run_ps("status.ps1")
+    if action == "services":
+        result = {}
+        for name, port in (("ollama",11434),("n8n",5678)):
+            try:
+                with socket.create_connection((HOST,port),timeout=2):
+                    result[name] = {"port":port,"reachable":True}
+            except OSError:
+                result[name] = {"port":port,"reachable":False}
+        return result
+    if action == "ollama_models":
+        data = local_json(11434, "/api/tags")
+        return {"models": [{"name": m.get("name"), "size": m.get("size")}
+                           for m in data.get("models", [])]}
+    if action == "ollama_ask":
+        data = local_json(11434, "/api/generate",
+                          {"model": obj["model"], "prompt": obj["prompt"],
+                           "stream": False, "options": {"num_predict": 512, "num_ctx": 4096}},
+                          timeout=180)
+        return {"model": data.get("model"), "response": data.get("response"),
+                "done": data.get("done"), "done_reason": data.get("done_reason")}
+    if action in ("workspace_inventory","csv_profile","write_csv_report"):
+        import file_tasks as ft
+        try:
+            if action=="workspace_inventory": return ft.inventory(DATA/"inbox")
+            if action=="csv_profile": return ft.summarize(ft.load(DATA/"inbox",obj["file"]))
+            return ft.report(DATA/"inbox",DATA/"output",obj["file"],obj["sha256"])
+        except (ValueError,OSError,UnicodeError) as exc:
+            raise Fault(400,"CSV task rejected: "+str(exc)) from exc
+    if action in ("table_inventory","output_inventory","xlsx_profile","imax_screen","write_imax_report"):
+        import excel_tasks as et
+        try:
+            if action=="table_inventory": return et.inventory(DATA/"inbox",{".xlsx",".csv"})
+            if action=="output_inventory": return et.inventory(DATA/"output",{".xlsx",".docx",".txt"})
+            raw=et.load(DATA/"inbox",obj["file"])
+            if action=="xlsx_profile": return et.profile(raw)
+            if action=="imax_screen": return et.screen(raw,obj["map"])[2]
+            return et.report(raw,obj["map"],obj["sha256"],DATA/"output")
+        except Exception as exc: raise Fault(400,"Excel task rejected: "+str(exc)[:200]) from exc
+    if action in ("maintenance_status","check_updates"):
+        root=os.environ.get("NN_MANAGER_ROOT")
+        if not root: return {"state":"manager_not_configured"}
+        p=Path(root)
+        if action=="check_updates":
+            proc=subprocess.Popen([sys.executable,"-E","-s",str(p/"manager.py"),"check"],cwd=p,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
+            return {"state":"check_started","note":"Read maintenance_status for result"}
+        try: result=json.loads((p/"updates/status.json").read_text(encoding="utf-8"))
+        except (OSError,ValueError):result={"state":"not_checked"}
+        return {"update":result,"software":{"git":bool(__import__("shutil").which("git")),"ollama":bool(__import__("shutil").which("ollama")),"winget":bool(__import__("shutil").which("winget"))},"approval":"Activation and installers require local manager"}
+    if action == "write_demo_report":
+        return run_ps("demo.ps1")
+    raise Fault(400, "Unknown action")
+
+class Gateway:
+    def __init__(self, client, approval, runner=execute, clock=time.monotonic):
+        self.client = client
+        self.approval = approval
+        self.runner = runner
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.jobs = {}
+        self.recent = []
+        self.closing = False
+    def authenticate(self, header, admin=False):
+        expected = "Bearer " + (self.approval if admin else self.client)
+        if not isinstance(header, str) or not hmac.compare_digest(header.encode(), expected.encode()):
+            audit("auth_denied", approval_endpoint=admin)
+            raise Fault(401, "Unauthorized")
+    def limit(self):
+        with self.lock:
+            now = self.clock()
+            self.recent = [x for x in self.recent if now-x < 60]
+            if len(self.recent) >= 60:
+                raise Fault(429, "Rate limit")
+            self.recent.append(now)
+    def clean(self):
+        now = self.clock()
+        for jid in list(self.jobs):
+            j = self.jobs[jid]
+            if j["state"] == "pending" and now-j["created"] >= TTL:
+                j["state"] = "expired"
+                audit("expired", id=jid, action=j["action"])
+            if j["state"] != "running" and now-j["created"] > 1800:
+                del self.jobs[jid]
+    def submit(self, obj):
+        action = validate(obj)
+        jid = secrets.token_hex(16)
+        if action in APPROVE:
+            obj=dict(obj)
+            if action=="write_csv_report":
+                import file_tasks as ft
+                try: obj["sha256"]=ft.summarize(ft.load(DATA/"inbox",obj["file"]))["sha256"]
+                except (ValueError,OSError,UnicodeError) as exc: raise Fault(400,"Unable to read source CSV") from exc
+            if action=="write_imax_report":
+                import excel_tasks as et
+                try:
+                    raw=et.load(DATA/"inbox",obj["file"])
+                    _,_,summary=et.screen(raw,obj["map"])
+                    obj["sha256"]=summary["sha256"]
+                except Exception as exc: raise Fault(400,"Unable to read/match Excel source: "+str(exc)[:200]) from exc
+            with self.lock:
+                self.clean()
+                if self.closing: raise Fault(409,"Bridge stopping")
+                if len(self.jobs) >= 100 or sum(j["state"]=="pending" for j in self.jobs.values()) >= 10:
+                    raise Fault(429, "Approval queue full")
+                self.jobs[jid] = dict(id=jid, action=action, created=self.clock(), state="pending", request=obj)
+            audit("approval_requested", id=jid, action=action)
+            return 202, {"id": jid, "action": action, "state": "pending", "expires_in": TTL, "request": obj}
+        return 200, self.perform(jid, obj)
+    def perform(self, jid, obj):
+        action = obj["action"]
+        audit("started", id=jid, action=action)
+        try:
+            value = self.runner(obj)
+            audit("completed", id=jid, action=action)
+            return {"id": jid, "action": action, "state": "completed", "result": value}
+        except Exception as exc:
+            # No prompt, file contents, exception details or tokens in audit.
+            audit("failed", id=jid, action=action, error_type=type(exc).__name__)
+            reason = str(exc) if isinstance(exc, Fault) else "Local service/task unavailable or timed out"
+            return {"id": jid, "action": action, "state": "failed", "error": reason}
+    def public(self, j):
+        return {k:v for k,v in j.items() if k != "created"}
+    def pending(self):
+        with self.lock:
+            self.clean()
+            return [self.public(j) for j in self.jobs.values() if j["state"]=="pending"]
+    def get(self, jid):
+        with self.lock:
+            self.clean()
+            if jid not in self.jobs:
+                raise Fault(404, "Unknown approval id")
+            return self.public(self.jobs[jid])
+    def decide(self, jid, decision):
+        if decision not in ("approve", "deny"):
+            raise Fault(400, "Invalid decision")
+        with self.lock:
+            self.clean()
+            if self.closing: raise Fault(409,"Bridge stopping")
+            j = self.jobs.get(jid)
+            if j is None or j["state"] != "pending":
+                raise Fault(409, "Request missing, expired or already decided")
+            j["state"] = "running" if decision=="approve" else "denied"
+            action = j["action"]
+            audit(decision, id=jid, action=action)
+            if decision=="deny":
+                return self.public(j)
+        result = self.perform(jid, dict(j["request"]))
+        with self.lock:
+            self.jobs[jid].update(result)
+            return self.public(self.jobs[jid])
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(10)
+    def log_message(self, *args):
+        pass
+    def reply(self, status, obj):
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+    def body(self):
+        if self.headers.get("Transfer-Encoding") or self.headers.get_content_type() != "application/json":
+            raise Fault(415, "JSON required")
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths)!=1 or not lengths[0].isdigit() or not 0 < int(lengths[0]) <= MAX_BODY:
+            raise Fault(413, "Invalid request size")
+        try:
+            return json.loads(self.rfile.read(int(lengths[0])))
+        except (ValueError, UnicodeError):
+            raise Fault(400, "Invalid JSON")
+    def handle_api(self, post):
+        g = self.server.gateway
+        # Browser-origin requests are not part of this API. No CORS.
+        if self.headers.get("Origin") or self.headers.get("Sec-Fetch-Site"):
+            raise Fault(403, "Browser-origin requests forbidden")
+        if self.headers.get("Host") not in (f"127.0.0.1:{PORT}", f"localhost:{PORT}", f"host.docker.internal:{PORT}"):
+            raise Fault(403, "Untrusted host")
+        admin = self.path.startswith("/v1/local/")
+        g.authenticate(self.headers.get("Authorization"), admin)
+        g.limit()
+        if post and self.path == "/v1/actions":
+            return g.submit(self.body())
+        if post and self.path == "/v1/local/stop":
+            obj = self.body()
+            if obj != {"confirm": "STOP"}:
+                raise Fault(400, "Confirm STOP")
+            with g.lock:
+                g.clean()
+                if any(j["state"] in ("pending","running") for j in g.jobs.values()):raise Fault(409,"Pending or running approval work")
+                g.closing=True
+            audit("local_stop_requested")
+            return 200, {"state": "stopping"}
+        if not post and self.path == "/v1/local/pending":
+            return 200, {"pending": g.pending()}
+        match = re.fullmatch(r"/v1/jobs/([0-9a-f]{32})", self.path)
+        if not post and match:
+            return 200, g.get(match[1])
+        match = re.fullmatch(r"/v1/local/jobs/([0-9a-f]{32})", self.path)
+        if post and match:
+            obj = self.body()
+            if not isinstance(obj, dict) or set(obj)!={"decision"}:
+                raise Fault(400, "Invalid decision body")
+            return 200, g.decide(match[1], obj["decision"])
+        raise Fault(404, "Unknown endpoint")
+    def dispatch(self, post):
+        if self.path=="/ui" or self.path.startswith("/ui/"):
+            if self.server.dashboard is None:
+                self.reply(404,{"error":"UI unavailable"})
+            else:
+                self.server.dashboard.handle(self,post)
+            return
+        try:
+            status, obj = self.handle_api(post)
+        except Fault as exc:
+            status, obj = exc.status, {"error": str(exc)}
+        except Exception:
+            status, obj = 500, {"error": "Internal error"}
+            audit("internal_error")
+        try:
+            self.reply(status, obj)
+        except (OSError, TimeoutError):
+            pass
+        if status == 200 and isinstance(obj,dict) and obj.get("state")=="stopping" and self.path == "/v1/local/stop":
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+    def do_GET(self):
+        self.dispatch(False)
+    def do_POST(self):
+        self.dispatch(True)
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = os.name != "nt"
+    def server_bind(self):
+        if os.name=="nt" and hasattr(socket,"SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
+        super().server_bind()
+    def __init__(self, gateway):
+        self.gateway = gateway
+        self.dashboard = None
+        self.slots = threading.BoundedSemaphore(8)
+        super().__init__((HOST, PORT), Handler)
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+    def process_request_thread(self, *args):
+        try:
+            super().process_request_thread(*args)
+        finally:
+            self.slots.release()
+
+def api(path, body=None, admin=False, timeout=200):
+    return local_json(PORT, path, body, key("approval" if admin else "client"), timeout)
+
+def show(value):
+    print(json.dumps(value, ensure_ascii=False, indent=2))
+
+def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    p = argparse.ArgumentParser()
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for cmd in ("init", "serve", "pending", "client-key", "n8n-key", "ui-key", "push-status", "stop"):
+        sub.add_parser(cmd)
+    a = sub.add_parser("run")
+    a.add_argument("action", choices=ACTIONS)
+    a.add_argument("--model", choices=MODELS)
+    a.add_argument("--prompt")
+    a.add_argument("--file")
+    a.add_argument("--map")
+    for cmd in ("approve", "deny", "job"):
+        a = sub.add_parser(cmd)
+        a.add_argument("id")
+    args = p.parse_args()
+    if args.cmd == "init":
+        init()
+        print("Initialized")
+    elif args.cmd == "serve":
+        # CLI/installer may be elevated; the network-facing worker may not.
+        try:
+            verify_worker()
+        except Exception as exc:
+            with (DATA / "startup.log").open("a", encoding="utf-8") as f:
+                f.write(str(exc)+"\n")
+            raise SystemExit("Unsafe worker token; refusing to listen.")
+        setup_log()
+        with Server(Gateway(key("client"), key("approval"))) as server:
+            from dashboard import Dashboard
+            server.dashboard=Dashboard(server.gateway,key("ui"),PORT)
+            audit("server_started", port=PORT, worker_token=worker_status())
+            def periodic():
+                while True:
+                    try:
+                        root=Path(os.environ["NN_MANAGER_ROOT"])
+                        if json.loads((root/"release-policy.json").read_text(encoding="utf-8")).get("enabled") is True:
+                            execute({"action":"check_updates"})
+                    except Exception: pass
+                    time.sleep(6*3600)
+            if os.name=="nt" and os.environ.get("NN_MANAGER_ROOT"):
+                threading.Thread(target=periodic,daemon=True).start()
+            server.serve_forever()
+    elif args.cmd in ("client-key", "n8n-key", "ui-key"):
+        print(key(args.cmd.split("-")[0]))
+    elif args.cmd == "pending":
+        show(api("/v1/local/pending", admin=True))
+    elif args.cmd == "run":
+        body = {"action":args.action}
+        if args.action == "ollama_ask":
+            body.update(model=args.model, prompt=args.prompt)
+        if args.action in ("csv_profile","write_csv_report"): body["file"]=args.file
+        if args.action in ("xlsx_profile","imax_screen","write_imax_report"):
+            body["file"]=args.file
+            if args.action!="xlsx_profile": body["map"]=json.loads(args.map or "{}")
+        reply=api("/v1/actions", body)
+        show(reply)
+        if reply.get("state")=="failed":
+            raise SystemExit(1)
+    elif args.cmd == "job":
+        if not re.fullmatch(r"[a-f0-9]{32}", args.id):
+            raise SystemExit("Invalid id")
+        show(api("/v1/jobs/"+args.id))
+    elif args.cmd in ("approve", "deny"):
+        if not sys.stdin.isatty() or not re.fullmatch(r"[a-f0-9]{32}", args.id):
+            raise SystemExit("Interactive terminal and valid id required")
+        pending = api("/v1/local/pending", admin=True)["pending"]
+        item = next((j for j in pending if j["id"] == args.id), None)
+        if not item:
+            raise SystemExit("Not pending")
+        show(item)
+        if input("Type "+args.cmd.upper()+" to confirm: ") != args.cmd.upper():
+            raise SystemExit("Cancelled")
+        show(api("/v1/local/jobs/"+args.id, {"decision": args.cmd}, admin=True))
+    elif args.cmd == "stop":
+        if not sys.stdin.isatty() or input("Type STOP to confirm: ") != "STOP":
+            raise SystemExit("Cancelled")
+        show(api("/v1/local/stop", {"confirm":"STOP"}, admin=True))
+    elif args.cmd == "push-status":
+        status = api("/v1/actions", {"action":"system_status"})
+        if status.get("state") != "completed":
+            raise SystemExit("Status task failed")
+        # Fixed local-only endpoint; no remote target or arbitrary payload.
+        show(local_json(5678, "/webhook/ngannguyet-status", status, key("n8n")))
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, Fault, ValueError, RuntimeError) as exc:
+        if len(sys.argv)>1 and sys.argv[1]=="serve":
+            try:
+                (DATA / "startup.log").write_text(str(exc), encoding="utf-8")
+            except OSError:
+                pass
+        sys.exit("Error: "+str(exc))
