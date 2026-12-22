@@ -1,0 +1,65 @@
+name: Publish signed Bridge update
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version matching bridge.py, e.g. 1.4.2'
+        required: true
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: bridge-production-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install release tooling and test
+        run: |
+          python3 -m venv "$RUNNER_TEMP/bridge-venv"
+          "$RUNNER_TEMP/bridge-venv/bin/pip" install cryptography==50.0.0
+          "$RUNNER_TEMP/bridge-venv/bin/python" -m unittest discover -s tests -q
+      - name: Validate and sign
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          BRIDGE_SIGNING_KEY_PEM: ${{ secrets.BRIDGE_SIGNING_KEY_PEM }}
+        run: |
+          set -eu
+          umask 077
+          "$RUNNER_TEMP/bridge-venv/bin/python" - <<'PY'
+          import os, pathlib, tempfile, hashlib, shutil
+          import updater, release_builder
+          from cryptography.hazmat.primitives import serialization, hashes
+          from cryptography.hazmat.primitives.asymmetric import padding
+          v = os.environ['RELEASE_VERSION']
+          assert updater.version(v) > updater.version(updater.read_json(pathlib.Path('release/manifest.json'))['version'])
+          pem = os.environ.pop('BRIDGE_SIGNING_KEY_PEM').encode()
+          with tempfile.TemporaryDirectory() as tmp:
+              root = pathlib.Path(tmp)
+              key = root / 'signing.pem'
+              key.write_bytes(pem)
+              out = root / 'signed'
+              release_builder.build(pathlib.Path.cwd(), v, out, key)
+              pub = (out / 'public-key.xml').read_bytes()
+              assert hashlib.sha256(pub).hexdigest() == '5ef5b45190212fca4e8cb0494d2d96748e536b16d25d7eacb197ba62454ac388'
+              assert pub == pathlib.Path('release/public-key.xml').read_bytes()
+              private = serialization.load_pem_private_key(pem, password=None)
+              private.public_key().verify((out/'manifest.json.sig').read_bytes(), (out/'manifest.json').read_bytes(), padding.PKCS1v15(), hashes.SHA256())
+              for f in out.iterdir():
+                  if f.name != 'public-key.xml':
+                      shutil.copyfile(f, pathlib.Path('release') / f.name)
+          PY
+      - name: Publish signed files atomically
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- release/manifest.json release/manifest.json.sig "release/NganNguyetBridge-$RELEASE_VERSION.zip"
+          git commit -m "Publish signed Bridge $RELEASE_VERSION"
+          git push origin HEAD:main
