@@ -23,6 +23,32 @@ class ExcelTests(unittest.TestCase):
         self.assertEqual(r["result"]["valid_rows"],3)
         self.assertEqual(r["result"]["invalid_row_preview"],[4])
         self.assertEqual(r["result"]["at_or_above_rated"],1)
+    def test_suggest_exact_headers(self):
+        _,r=self.g.submit({"action":"imax_suggest","file":"test.xlsx"})
+        self.assertEqual(r["result"]["state"],"single_candidate")
+        self.assertEqual(r["result"]["candidates"][0]["map"],M)
+        self.assertEqual(list((self.root/"output").iterdir()),[])
+    def test_suggest_vietnamese_and_ambiguous(self):
+        f=self.root/"inbox"/"vn.xlsx"
+        x.write_xlsx(f,[["Báo cáo"],["Tên trạm","Imax (A)","I định mức (A)","Sở hữu"],["A",100,80,"KH"]])
+        r=x.suggest_mapping(f.read_bytes())
+        self.assertEqual(r["candidates"][0]["map"]["header_row"],2)
+        f2=self.root/"inbox"/"amb.xlsx"
+        x.write_xlsx(f2,[["Trạm","Imax","Imax (A)","Định mức (A)"]])
+        r=x.suggest_mapping(f2.read_bytes())
+        self.assertEqual(r["state"],"review_required")
+        self.assertFalse(r["candidates"])
+        self.assertEqual(r["ambiguous_count"],1)
+    def test_suggest_no_unit_guess(self):
+        f=self.root/"inbox"/"wrong.xlsx"
+        x.write_xlsx(f,[["Trạm","Imax kA","Công suất kVA"]])
+        r=x.suggest_mapping(f.read_bytes())
+        self.assertFalse(r["candidates"])
+        self.assertEqual(r["state"],"review_required")
+    def test_priority_owner(self):
+        _,r=self.g.submit({"action":"imax_screen","file":"test.xlsx","map":M})
+        self.assertEqual(r["result"]["priority_preview"][0]["station"],"B")
+        self.assertEqual(r["result"]["at_or_above_rated_by_owner_top20"],{"KH":1})
     def test_report(self):
         _,j=self.g.submit({"action":"write_imax_report","file":"test.xlsx","map":M})
         self.assertEqual(j["state"],"pending")
