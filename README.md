@@ -103,3 +103,12 @@ Không công bố cài đặt thành công cho đến khi Windows trả health v
 - `imax_suggest` nhận diện tên cột theo bí danh chính xác trên 20 dòng đầu có dữ liệu mỗi sheet. Trả về ứng viên ánh xạ, không tự chọn khi mơ hồ; người dùng phải xác nhận đơn vị A.
 - `imax_screen` thêm danh sách 20 dòng ưu tiên theo tỷ lệ Imax/định mức và số dòng đạt ngưỡng theo sở hữu. Không kết luận kỹ thuật, không tự thao tác lưới điện.
 - 45 trường hợp kiểm thử Python đạt trên môi trường phát triển; kiểm thử Windows sau kích hoạt vẫn cần thực hiện.
+
+## 1.4.3 — RAG, Playwright và Power Automate Desktop
+
+- Giao diện cục bộ: Kiểm tra tích hợp, Thử RAG mẫu, Hỏi kho tri thức, Thử Playwright. N8n dùng các action JSON tương ứng: integration_status, rag_demo, rag_ask (prompt), playwright_smoke. Không có URL hoặc lệnh tùy ý.
+- RAG dùng bge-m3:latest và qwen3:14b qua Ollama loopback; thư mục data/knowledge được tạo khi worker khởi động. Chỉ đưa bản sao TXT/MD UTF-8 đã chọn vào đây (tối đa 32 KiB mỗi tệp, tổng 24 đoạn). Tính embedding tại thời điểm hỏi, trả lời kèm đoạn nguồn và vị trí. Không đọc cả Google Drive, không gửi dữ liệu lên cloud, không có công cụ thực thi trong LLM. Kết quả cần đối chiếu. Thử mẫu bằng dữ liệu giả lập; không cần tệp thật.
+- Playwright: từ PowerShell thường ở thư mục manager, chạy `python -E -s .\manager.py bridge setup-playwright`, nhập INSTALL. Tạo venv riêng; pip cài bản cố định 1.62.0 từ PyPI, sau đó tải Chromium chính thức. Không sử dụng hồ sơ Chrome hiện hữu. API chỉ kiểm tra fixture ngoại tuyến (launch, fill, click, read); không chạy URL do client cung cấp.
+- Power Automate Desktop: `python -E -s .\manager.py bridge setup-pad`, nhập INSTALL nếu chưa đăng ký giao thức. WinGet tra đúng ID Microsoft.PowerAutomateDesktop; cài tương tác, không tự đồng ý EULA, yêu cầu UAC nếu cần. Flags tắt RDP, gateway, PiP và machine runtime theo tài liệu Microsoft. Kiểm tra tùy chọn trình cài đặt trước khi đồng ý. Nếu không tương thích, dừng/ dùng trình cài chính thức. Không bật unattended remote desktop.
+- Chạy flow PAD đã tạo và được kiểm tra: `python -E -s .\manager.py bridge pad-run <workflow-UUID>` (thay placeholder, nhập RUN). PAD có thể yêu cầu xác nhận, đăng nhập hoặc giấy phép; kiểm tra kết quả ở run history. Bridge chỉ báo launch_requested, không khẳng định flow hoàn thành. Không có flow thực tế mặc định; không đưa lệnh này lên API.
+- Không tự cài gói qua HTTP, không thêm cổng mạng, không thay đổi updater schema 1, không tự kích hoạt cập nhật. Việc áp dụng bản ký vẫn cần UPDATE.
