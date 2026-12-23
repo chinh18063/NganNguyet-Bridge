@@ -4,6 +4,7 @@ import ctypes
 import contextlib
 import datetime as dt
 import hmac
+import hashlib
 import http.client
 import json
 import logging
@@ -25,18 +26,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("NN_DATA_DIR", str(BASE / "data")))
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 HOST = "127.0.0.1"
 PORT = 8768
 MAX_BODY = 32768
 MAX_RESPONSE = 1024 * 1024
 TTL = 300
 MODELS = ("qwen3:14b", "qwen2.5-coder:14b", "qwen3.5:9b", "qwen3:8b")
-READ = ("health", "system_status", "services", "ollama_models", "ollama_ask", "workspace_inventory", "csv_profile", "table_inventory", "xlsx_profile", "imax_suggest", "imax_screen", "output_inventory", "maintenance_status", "check_updates", "integration_status", "rag_demo", "rag_ask", "playwright_smoke", "maintenance_inventory", "maintenance_jobs")
+READ = ("health", "system_status", "services", "ollama_models", "ollama_ask", "workspace_inventory", "csv_profile", "table_inventory", "xlsx_profile", "imax_suggest", "imax_screen", "output_inventory", "maintenance_status", "check_updates", "integration_status", "rag_demo", "rag_ask", "playwright_smoke", "maintenance_inventory", "maintenance_jobs", "sidecar_status")
 APPROVE = ("write_demo_report", "write_csv_report", "write_imax_report")
-SCOPED = ("maintenance_reconcile",)
+SCOPED = ("maintenance_reconcile","sidecar_reconcile")
 ACTIONS = READ + APPROVE + SCOPED
 MAINT = None
+SUPERVISOR = None
 LOG = logging.getLogger("bridge")
 
 class Fault(Exception):
@@ -555,8 +557,187 @@ class MaintenancePermission:
             audit("maintenance_policy_revoked")
             return {**self.state,"note":"Any already-running installer may finish; later jobs recheck policy."}
 
+# Fixed, audited sidecar recovery. No arbitrary remote process or path control.
+SIDECAR_HASHES = {'agent2': {'main.py': 'f697b691f3c84eb5580c43603310e5c2425640a78353d09a32512eab953c63d0', 'engine.py': '5e39492b949863dfa986156e49779da148834ef833f7f3c0f6ad01d617137192'}, 'pmis_worker': {'pmis_worker.py': '17340e17cc4106189c55268dd806eb9587530cc09c8b473bba2b9f430079179e', 'pmis_ui.py': '04cce868cfca7977f420accd7a4b5067bfcb8d03e97423518a13b9a74a2982c1', 'pmis_model.py': '51a9076230b89c5c08de99ee2405f02fac197d164e3c03bcb7083b695ad004ff', 'pmis_status.py': '7b6926ef0d147f4891c63ecfbf036282ab82294634400bec21732b4dd9db75f1'}}
+SIDECAR_PORTS = {"agent2":8770,"pmis_worker":8769}
+SIDECAR_POLICY = "sidecar-supervisor.json"
+
+def sidecar_plain(root, relative, directory=False):
+    p = _maintenance_plain(Path(root),True)
+    parts = Path(relative).parts
+    if Path(relative).is_absolute() or Path(relative).drive or not parts or any(x in ("..",".") for x in parts): raise ValueError("Unsafe fixed path")
+    for i,x in enumerate(parts):
+        p = _maintenance_plain(p/x, directory or i<len(parts)-1)
+    return p
+
+def sidecar_policy(data):
+    try:
+        p=sidecar_plain(data,SIDECAR_POLICY)
+        if p.stat().st_size>1024:raise ValueError("Policy size")
+        obj=json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(obj,dict) or set(obj)!={"enabled"} or type(obj["enabled"]) is not bool:raise ValueError("Policy")
+        return obj["enabled"]
+    except FileNotFoundError:return False
+
+def save_sidecar_policy(data,enabled):
+    import tempfile
+    root=_maintenance_plain(Path(data),True)
+    p=root/SIDECAR_POLICY
+    if p.exists() or p.is_symlink():sidecar_plain(data,SIDECAR_POLICY)
+    with tempfile.NamedTemporaryFile(dir=root,delete=False) as f:
+        tmp=Path(f.name);f.write(json.dumps({"enabled":enabled}).encode("ascii"));f.flush();os.fsync(f.fileno())
+    try:os.replace(tmp,p)
+    finally:tmp.unlink(missing_ok=True)
+
+def sidecar_probe(name):
+    port=SIDECAR_PORTS[name]
+    con=http.client.HTTPConnection("127.0.0.1",port,timeout=2)
+    try:
+        con.request("GET","/api/status?brief=1" if name=="agent2" else "/health")
+        response=con.getresponse()
+        if name=="agent2" and response.status==200:
+            result=json.loads(response.read(2_000_000))
+            return "online" if result.get("app")=="NN Agent 2.0" and result.get("mode")=="read_only_plan" else "port_occupied"
+        if name=="pmis_worker" and response.status==401 and response.getheader("Server","").startswith("NNPMIS/1.1"):
+            return "online_unauthed"
+        return "port_occupied"
+    except ConnectionRefusedError:return "offline"
+    except (OSError,ValueError,AttributeError,http.client.HTTPException):return "probe_indeterminate"
+    finally:con.close()
+
+def sidecar_inspect(data,name):
+    """Read only known filenames, code hashes and queue counts; never open tokens or session content."""
+    data=Path(data)
+    if name not in SIDECAR_HASHES:raise ValueError("Unsupported worker")
+    rel="agent2" if name=="agent2" else "pmis-worker/app"
+    try:
+        root=sidecar_plain(data,rel,True)
+    except FileNotFoundError:return {"install":"missing"}
+    except (OSError,ValueError):return {"install":"invalid_path"}
+    try:
+        for filename,expected in SIDECAR_HASHES[name].items():
+            p=sidecar_plain(root,filename)
+            if p.stat().st_size>2_000_000 or hashlib.sha256(p.read_bytes()).hexdigest()!=expected:
+                return {"install":"unrecognized_version"}
+        if name=="agent2":
+            for filename in ("config.json","stations_2026.json","dashboard.html"):sidecar_plain(root,filename)
+            return {"install":"verified","ready":True}
+        venv=sidecar_plain(data,"playwright-venv/Scripts/python.exe")
+        state=sidecar_plain(data,"pmis-worker/state",True)
+        # Presence only. Never read cookie or API token.
+        try:sidecar_plain(state,"session.json");session=True
+        except FileNotFoundError:session=False
+        try:db=sidecar_plain(state,"jobs.sqlite3")
+        except FileNotFoundError:return {"install":"verified","ready":False,"reason":"no_queue"}
+        with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=1)) as cx:
+            rows=cx.execute("SELECT state,COUNT(*) FROM jobs GROUP BY state").fetchall()
+        known={"queued_plan","planning","planned","queued_apply","applying","blocked","completed","needs_reconcile","reconciled"}
+        if any(state not in known for state,count in rows):return {"install":"verified","ready":False,"reason":"unknown_queue_state"}
+        counts={str(state):count for state,count in rows}
+        blocked=any(counts.get(x,0) for x in ("queued_apply","applying","needs_reconcile"))
+        return {"install":"verified","ready":session and not blocked,"queue_counts":counts,
+                "session_file_present":session,"reason":"review_pending_write" if blocked else ("session_missing" if not session else "ready")}
+    except FileNotFoundError:return {"install":"incomplete"}
+    except (sqlite3.Error,OSError,ValueError):return {"install":"indeterminate"}
+
+def sidecar_start(data,name):
+    """Start one verified installed program as current normal user. No job submission or approval."""
+    verify_worker()
+    if os.name!="nt":raise RuntimeError("Windows required")
+    if not sidecar_policy(data):raise RuntimeError("Policy disabled")
+    info=sidecar_inspect(data,name)
+    if not info.get("ready") or info.get("install")!="verified":raise RuntimeError("Worker not ready")
+    if sidecar_probe(name)!="offline":raise RuntimeError("Port no longer offline")
+    rel="agent2" if name=="agent2" else "pmis-worker/app"
+    root=sidecar_plain(data,rel,True)
+    entry="main.py" if name=="agent2" else "pmis_worker.py"
+    python=Path(sys.executable) if name=="agent2" else sidecar_plain(data,"playwright-venv/Scripts/python.exe")
+    # Fixed isolation bootstrap, verified module directory appended after stdlib and venv.
+    wrapper="import runpy,sys;sys.path.append(sys.argv[1]);p=sys.argv[2];sys.argv=[p,'serve'];runpy.run_path(p,run_name='__main__')"
+    env=os.environ.copy()
+    env.pop("NN_PMIS_STATE",None)
+    if name=="pmis_worker":env["NN_PMIS_STATE"]=str(sidecar_plain(data,"pmis-worker/state",True))
+    return subprocess.Popen([str(python),"-I","-B","-c",wrapper,str(root),str(root/entry)],cwd=root,env=env,
+        stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+        creationflags=subprocess.DETACHED_PROCESS|subprocess.CREATE_NEW_PROCESS_GROUP)
+
+def native_sidecar_approval():
+    verify_worker()
+    if os.name!="nt":return False
+    msg=("Authorize Bridge to monitor and restart only the verified installed NN Agent 2.0 and PMIS Worker "
+         "when their local ports are offline? No downloads, arbitrary commands, elevations, job submissions or approvals. "
+         "PMIS restart is blocked if any write is pending or uncertain. Existing read-only jobs may resume. "
+         "This permission can be revoked. Default: No.")
+    return ctypes.windll.user32.MessageBoxW(None,msg,"NganNguyet Bridge - Worker recovery",0x4|0x20|0x100|0x10000)==6
+
+class SidecarSupervisor:
+    def __init__(self,data,gateway,probe=sidecar_probe,inspect=sidecar_inspect,launch=sidecar_start,clock=time.monotonic,approve=native_sidecar_approval):
+        self.data=Path(data);self.g=gateway;self.probe=probe;self.inspect=inspect;self.launch=launch
+        self.clock=clock;self.approve=approve;self.guard=threading.Lock()
+        self.events={};self.attempts={n:[] for n in SIDECAR_PORTS};self.procs={}
+        self.permission="not_requested";self.thread=None
+    def enabled(self):
+        try:return sidecar_policy(self.data)
+        except (OSError,ValueError):return False
+    def status(self):
+        return {"enabled":self.enabled(),"permission":self.permission,
+                "workers":{n:{**self.inspect(self.data,n),"connection":self.probe(n),"last":self.events.get(n,{})} for n in SIDECAR_PORTS},
+                "note":"Port identity is not proof of valid PMIS login or completed jobs; tokens are never read."}
+    def request(self):
+        with self.g.lock:
+            if self.g.closing or self.g.local_setup_busy:return {"state":"busy"}
+            self.g.local_setup_busy=True;self.permission="waiting_local_approval"
+        def dialog():
+            accepted=False
+            try:
+                accepted=self.approve()
+                if accepted:
+                    save_sidecar_policy(self.data,True);self.permission="authorized";audit("sidecar_recovery_authorized")
+                else:self.permission="cancelled"
+            except Exception:self.permission="failed"
+            finally:
+                with self.g.lock:self.g.local_setup_busy=False
+            if accepted and self.enabled():self.request_reconcile()
+        threading.Thread(target=dialog,daemon=True).start()
+        return {"state":"waiting_local_approval"}
+    def revoke(self):
+        with self.g.lock:
+            if self.g.local_setup_busy:return {"state":"busy"}
+            save_sidecar_policy(self.data,False);self.permission="revoked";audit("sidecar_recovery_revoked")
+        return {"state":"revoked","note":"Already running processes remain running."}
+    def request_reconcile(self):
+        with self.guard:
+            if self.g.closing:return {"state":"bridge_stopping"}
+            if self.thread and self.thread.is_alive():return {"state":"already_running"}
+            if not self.enabled():return {"state":"policy_required"}
+            self.thread=threading.Thread(target=self.reconcile,daemon=True,name="NN-sidecar");self.thread.start()
+            return {"state":"queued"}
+    def reconcile(self):
+        for name in SIDECAR_PORTS:
+            try:
+                if not self.enabled() or self.g.closing:return
+                connection=self.probe(name)
+                if connection!="offline":self.events[name]={"state":connection};continue
+                p=self.procs.get(name)
+                if p is not None and p.poll() is None:self.events[name]={"state":"starting"};continue
+                info=self.inspect(self.data,name)
+                if info.get("install")!="verified" or not info.get("ready"):
+                    self.events[name]={"state":"blocked","reason":info.get("reason",info.get("install"))};continue
+                now=self.clock();a=self.attempts[name]=[t for t in self.attempts[name] if now-t<3600]
+                if (a and now-a[-1]<300) or len(a)>=3:
+                    self.events[name]={"state":"backoff"};continue
+                with self.g.lock:
+                    if self.g.closing or self.g.local_setup_busy or not self.enabled():continue
+                    a.append(now);self.procs[name]=self.launch(self.data,name)
+                self.events[name]={"state":"start_requested"};audit("sidecar_start_requested",worker=name)
+            except Exception:self.events[name]={"state":"start_failed"};audit("sidecar_start_failed",worker=name)
+
+
 def execute(obj):
     action = obj["action"]
+    if action in ("sidecar_status","sidecar_reconcile"):
+        if SUPERVISOR is None:raise Fault(503,"Supervisor not initialized")
+        return SUPERVISOR.status() if action=="sidecar_status" else SUPERVISOR.request_reconcile()
     if action in ("maintenance_inventory","maintenance_jobs","maintenance_reconcile"):
         if MAINT is None:raise Fault(503,"Maintenance not initialized")
         if action=="maintenance_inventory":return MAINT.inventory()
@@ -844,7 +1025,7 @@ def show(value):
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
 def main():
-    global MAINT
+    global MAINT,SUPERVISOR
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     p = argparse.ArgumentParser()
@@ -905,7 +1086,8 @@ def main():
             from dashboard import Dashboard
             try:MAINT=Maintenance(DATA,gateway=server.gateway)
             except (OSError,ValueError,sqlite3.Error):audit("software_maintenance_unavailable")
-            server.dashboard=Dashboard(server.gateway,key("ui"),PORT,VERSION,DATA/"ui-sessions.json",maintenance=IntegrationSetup(server.gateway),software_permission=MaintenancePermission(server.gateway,MAINT) if MAINT else None)
+            SUPERVISOR=SidecarSupervisor(DATA,server.gateway)
+            server.dashboard=Dashboard(server.gateway,key("ui"),PORT,VERSION,DATA/"ui-sessions.json",maintenance=IntegrationSetup(server.gateway),software_permission=MaintenancePermission(server.gateway,MAINT) if MAINT else None,supervisor=SUPERVISOR)
             audit("server_started", port=PORT, worker_token=worker_status())
             if os.name=="nt" and MAINT is not None:
                 try:reconcile_maintenance()
@@ -920,6 +1102,12 @@ def main():
                     time.sleep(6*3600)
             if os.name=="nt" and os.environ.get("NN_MANAGER_ROOT"):
                 threading.Thread(target=periodic,daemon=True).start()
+            def monitor_sidecars():
+                while not server.gateway.closing:
+                    try: SUPERVISOR.request_reconcile()
+                    except Exception: audit("sidecar_supervisor_error")
+                    time.sleep(60)
+            if os.name=="nt":threading.Thread(target=monitor_sidecars,daemon=True,name="NN-sidecar-monitor").start()
             server.serve_forever()
     elif args.cmd in ("client-key", "n8n-key", "ui-key"):
         print(key(args.cmd.split("-")[0]))

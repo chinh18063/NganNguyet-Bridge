@@ -141,3 +141,17 @@ Không công bố cài đặt thành công cho đến khi Windows trả health v
 - Bản phát hành dùng nguyên bảy tệp trong allowlist schema 1; kích hoạt vẫn
   phải có xác nhận UPDATE tại manager trên Windows. Các kiểm thử được thực hiện
   bằng Python và backend WinGet giả lập, cần xác minh thực tế trên máy Windows.
+
+## 1.5.1 — Giám sát Worker (Agent2 / PMIS)
+
+- Chẩn đoán hai Worker tại 8770 và 8769; phân biệt không có mã cài đặt, thiếu file,
+  phiên code không nhận diện, cổng bị chiếm, kết nối và trạng thái khởi động.
+- Chỉ khởi động đúng hai ứng dụng đã cài trong thư mục cố định, kiểm tra SHA-256 mã
+  đã rà soát của gói Agent2 2.0 và PMIS Worker 1.1. Không tải hoặc chạy lệnh tự do.
+- Quyền tự phục hồi mặc định tắt; cấp một lần bằng hộp thoại Windows, thu hồi tại dashboard.
+  Giám sát mỗi 60 giây, tối đa 3 lần khởi động trong một giờ, giãn ít nhất 5 phút.
+- PMIS chỉ khôi phục khi có phiên cục bộ và xác định hàng đợi không có lô ghi đã
+  duyệt/đang ghi/chưa đối chiếu. Không đọc token/cookie, không nộp, duyệt hoặc tự
+  chạy lại lô ghi. Sau khi chạy, các công việc đọc đã xếp có thể tiếp tục.
+- Không cài Worker nếu thiếu, không sửa hay thay thế code khác hash; không kết luận
+  đăng nhập PMIS hợp lệ chỉ dựa trên port. Cần kiểm chứng trên máy Windows.
