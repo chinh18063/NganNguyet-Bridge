@@ -72,3 +72,51 @@ class SupervisorTests(unittest.TestCase):
     def test_catalog_exact(self):
         self.assertEqual(set(bridge.SIDECAR_HASHES),{"agent2","pmis_worker"})
         with self.assertRaises(ValueError):bridge.sidecar_inspect(self.data,"powershell")
+
+class WindowsProbeTests(unittest.TestCase):
+    def test_wsa_refusal(self):
+        for exc in (ConnectionRefusedError("refused"), OSError(10061,"WSAECONNREFUSED")):
+            with patch.object(bridge.http.client,"HTTPConnection") as factory:
+                factory.return_value.connect.side_effect=exc
+                self.assertEqual(bridge.sidecar_probe("agent2"),"offline")
+                factory.assert_called_once_with("127.0.0.1",8770,timeout=5)
+                factory.return_value.request.assert_not_called()
+    def test_timeout_never_treated_as_free(self):
+        for exc in (TimeoutError("timed out"),OSError(10060,"WSAETIMEDOUT"),PermissionError("blocked")):
+            with patch.object(bridge.http.client,"HTTPConnection") as factory:
+                factory.return_value.connect.side_effect=exc
+                self.assertEqual(bridge.sidecar_probe("pmis_worker"),"probe_indeterminate")
+    def test_protocol_refusal_not_free(self):
+        with patch.object(bridge.http.client,"HTTPConnection") as factory:
+            factory.return_value.request.side_effect=ConnectionRefusedError("closed")
+            self.assertEqual(bridge.sidecar_probe("pmis_worker"),"probe_indeterminate")
+    def test_agent_identity(self):
+        with patch.object(bridge.http.client,"HTTPConnection") as factory:
+            r=factory.return_value.getresponse.return_value;r.status=200;r.read.return_value=b'{"app":"NN Agent 2.0","mode":"read_only_plan"}'
+            self.assertEqual(bridge.sidecar_probe("agent2"),"online")
+            r.read.return_value=b'{"app":"other"}'
+            self.assertEqual(bridge.sidecar_probe("agent2"),"port_occupied")
+    def test_pmis_identity(self):
+        with patch.object(bridge.http.client,"HTTPConnection") as factory:
+            r=factory.return_value.getresponse.return_value;r.status=401;r.getheader.return_value="NNPMIS/1.1 Python"
+            self.assertEqual(bridge.sidecar_probe("pmis_worker"),"online_unauthed")
+            r.getheader.return_value="unknown"
+            self.assertEqual(bridge.sidecar_probe("pmis_worker"),"port_occupied")
+    def test_unknown_worker_code_safe_diagnostic(self):
+        with tempfile.TemporaryDirectory() as d:
+            data=Path(d);root=data/"pmis-worker"/"app";root.mkdir(parents=True)
+            (root/"pmis_worker.py").write_text("not recognized")
+            r=bridge.sidecar_inspect(data,"pmis_worker")
+            self.assertEqual(r["install"],"unrecognized_version")
+            self.assertEqual(r["code_status"]["pmis_worker.py"],"unrecognized")
+            self.assertEqual(r["code_status"]["pmis_status.py"],"missing")
+    def test_manager_status_restricted(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);self.assertFalse(bridge.windows_manager_status(root)["installed"])
+            wm=root/"windows-manager";wm.mkdir()
+            (wm/"grant.json").write_text(json.dumps({"schema":1,"enabled":True,"secret":"must not leave"}))
+            (wm/"status.json").write_text(json.dumps({"manager":"2.0.0","state":"running","at":"2026-12-23T07:17:25+00:00","components":{"agent2_install":"existing_verified","pmis-worker_install":"secret value","playwright":"blocked:CalledProcessError"},"secret":"must not leave"}))
+            status=bridge.windows_manager_status(root)
+            self.assertTrue(status["authorized"]);self.assertEqual(status["version"],"2.0.0")
+            self.assertEqual(status["components"],{"agent2_install":"existing_verified","playwright":"blocked:CalledProcessError"})
+            self.assertNotIn("secret",json.dumps(status))
