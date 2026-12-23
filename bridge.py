@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("NN_DATA_DIR", str(BASE / "data")))
-VERSION = "1.5.2"
+VERSION = "1.5.3"
 HOST = "127.0.0.1"
 PORT = 8768
 MAX_BODY = 32768
@@ -657,6 +657,94 @@ def windows_manager_status(root):
     except (OSError,ValueError,TypeError,AttributeError):pass
     return result
 
+PMIS_MIGRATION_HELPER_SHA="ac435f39e242e3c45ac86a8d8720c8da4227d9b354da98c9f6a55497e3066047"
+MANAGER_MIGRATION_GRANT={"schema":1,"enabled":True,"signed_bridge_updates":True,"install_bundled_workers":True,"migrate_known_pmis_1_0":True,"startup":True,"triggercmd_fixed_actions":True,"winget_user_scope":True,"accept_vendor_terms":True,"playwright_fixed":True,"ollama_small_models":True}
+
+def pmis_migration_authorized(root,data):
+    try:
+        if sidecar_plain(root,"data",True).resolve()!=Path(data).resolve() or not sidecar_policy(data):return False
+        p=sidecar_plain(root,"windows-manager/grant.json")
+        if p.stat().st_size>4096:return False
+        obj=json.loads(p.read_text(encoding="utf-8"))
+        return obj==MANAGER_MIGRATION_GRANT and all(type(obj[k]) is type(v) for k,v in MANAGER_MIGRATION_GRANT.items())
+    except (OSError,ValueError,TypeError,AttributeError):return False
+
+def pmis_queue_counts(target):
+    db=sidecar_plain(target,"state/jobs.sqlite3")
+    with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=1)) as cx:
+        rows=cx.execute("SELECT state,COUNT(*) FROM jobs GROUP BY state").fetchall()
+    known={"queued_plan","planning","planned","queued_apply","applying","blocked","completed","needs_reconcile","reconciled"}
+    if any(state not in known for state,count in rows):raise ValueError("Unknown queue state")
+    return {str(state):count for state,count in rows}
+
+def pmis_backup_clean(target):
+    """Do not start a Worker while any prior code migration has an incomplete marker."""
+    try:root=sidecar_plain(target,"update-backups",True)
+    except FileNotFoundError:return True
+    try:
+        for n,folder in enumerate(root.iterdir()):
+            if n>=1000:return False
+            _maintenance_plain(folder,True)
+            mark=folder/"IN_PROGRESS"
+            if mark.exists() or mark.is_symlink():return False
+        return True
+    except (OSError,ValueError):return False
+
+def pmis_migration_helper(root):
+    """Only execute the exact reviewed updater bundled by the already-authorized manager."""
+    import types
+    file=sidecar_plain(root,"windows-manager/pmis_migration.py")
+    if file.stat().st_size>500_000:raise RuntimeError("Migration helper size")
+    raw=file.read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=PMIS_MIGRATION_HELPER_SHA:raise RuntimeError("Migration helper hash")
+    module=types.ModuleType("_nn_reviewed_pmis_migration")
+    module.__file__=str(file);sys.modules[module.__name__]=module
+    try:exec(compile(raw,str(file),"exec"),module.__dict__)
+    except BaseException:
+        sys.modules.pop(module.__name__,None);raise
+    return module
+
+def pmis_migration_plan(root,target,helper):
+    app=sidecar_plain(target,"app",True)
+    for filename,digest in PMIS_LEGACY_HASHES.items():
+        p=sidecar_plain(app,filename)
+        if p.stat().st_size>2_000_000 or hashlib.sha256(p.read_bytes()).hexdigest()!=digest:raise RuntimeError("Legacy code changed")
+    if (app/"pmis_status.py").exists() or (app/"pmis_status.py").is_symlink():raise RuntimeError("Unexpected existing status file")
+    source=sidecar_plain(root,"windows-manager/bundle/pmis-worker/app",True)
+    items=[]
+    for name,newhash in SIDECAR_HASHES["pmis_worker"].items():
+        origin=sidecar_plain(source,name)
+        if origin.stat().st_size>2_000_000 or hashlib.sha256(origin.read_bytes()).hexdigest()!=newhash:raise RuntimeError("Bundle mismatch")
+        before=PMIS_LEGACY_HASHES.get(name)
+        items.append(helper.FileUpdate(origin,app/name,"app/"+name,before is not None,before,newhash))
+    return items
+
+def migrate_known_pmis(data,root=None,helper_loader=pmis_migration_helper,probe=sidecar_probe):
+    """Run the same limited 1.0→1.1 migration already pre-authorized at the Windows console.
+    No new PMIS jobs, approvals, logins or writes; exact file hashes and the original Worker byte lock."""
+    if root is None:
+        env=os.environ.get("NN_MANAGER_ROOT")
+        if not env:return "manager_permission_required"
+        root=Path(env)
+    data=Path(data);root=Path(root)
+    if not pmis_migration_authorized(root,data):return "manager_permission_required"
+    if probe("pmis_worker")!="offline":return "migration_port_not_free"
+    try:
+        target=sidecar_plain(data,"pmis-worker",True)
+        if not pmis_backup_clean(target):return "migration_incomplete_backup"
+        helper=helper_loader(root)
+        with helper.worker_stopped(target):
+            if probe("pmis_worker")!="offline":return "migration_port_not_free"
+            counts=pmis_queue_counts(target)
+            if any(counts.get(x,0) for x in ("queued_apply","applying","needs_reconcile")):return "migration_review_pending_write"
+            items=pmis_migration_plan(root,target,helper)
+            if not pmis_migration_authorized(root,data):return "manager_permission_required"
+            helper.apply_plan(target,items)
+            if any(v!="expected" for v in sidecar_code_status(sidecar_plain(target,"app",True),"pmis_worker").values()):
+                return "migration_verification_failed"
+        return "migrated_1_0_to_1_1"
+    except (OSError,ValueError,RuntimeError,sqlite3.Error):return "migration_blocked"
+
 def sidecar_inspect(data,name):
     """Read only known filenames, code hashes and queue counts; never open tokens or session content."""
     data=Path(data)
@@ -670,12 +758,17 @@ def sidecar_inspect(data,name):
         codes=sidecar_code_status(root,name)
         if any(v!="expected" for v in codes.values()):
             if all(v=="missing" for v in codes.values()):return {"install":"incomplete","code_status":codes}
-            return {"install":"unrecognized_version","code_status":codes}
+            result={"install":"unrecognized_version","code_status":codes}
+            if name=="pmis_worker" and codes=={"pmis_worker.py":"known_legacy","pmis_ui.py":"known_legacy","pmis_model.py":"known_legacy","pmis_status.py":"missing"}:
+                try:result["queue_counts"]=pmis_queue_counts(root.parent)
+                except (OSError,ValueError,sqlite3.Error):result["queue_state"]="indeterminate"
+            return result
         if name=="agent2":
             for filename in ("config.json","stations_2026.json","dashboard.html"):sidecar_plain(root,filename)
             return {"install":"verified","ready":True}
         venv=sidecar_plain(data,"playwright-venv/Scripts/python.exe")
         state=sidecar_plain(data,"pmis-worker/state",True)
+        if not pmis_backup_clean(root.parent):return {"install":"verified","ready":False,"reason":"incomplete_migration_backup"}
         # Presence only. Never read cookie or API token.
         try:sidecar_plain(state,"session.json");session=True
         except FileNotFoundError:session=False
@@ -773,6 +866,17 @@ class SidecarSupervisor:
                 p=self.procs.get(name)
                 if p is not None and p.poll() is None:self.events[name]={"state":"starting"};continue
                 info=self.inspect(self.data,name)
+                if name=="pmis_worker" and info.get("code_status")=={"pmis_worker.py":"known_legacy","pmis_ui.py":"known_legacy","pmis_model.py":"known_legacy","pmis_status.py":"missing"}:
+                    with self.g.lock:
+                        if self.g.closing or self.g.local_setup_busy or not self.enabled():continue
+                        self.g.local_setup_busy=True
+                    try:
+                        migration=migrate_known_pmis(self.data)
+                        self.events[name]={"state":migration};audit("pmis_legacy_migration",state=migration)
+                    finally:
+                        with self.g.lock:self.g.local_setup_busy=False
+                    if migration!="migrated_1_0_to_1_1":continue
+                    info=self.inspect(self.data,name)
                 if info.get("install")!="verified" or not info.get("ready"):
                     self.events[name]={"state":"blocked","reason":info.get("reason",info.get("install"))};continue
                 now=self.clock();a=self.attempts[name]=[t for t in self.attempts[name] if now-t<3600]
