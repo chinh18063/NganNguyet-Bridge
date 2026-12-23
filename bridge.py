@@ -1,6 +1,7 @@
 """Local-only capability gateway. Python 3.10+, standard library."""
 import argparse
 import ctypes
+import errno
 import contextlib
 import datetime as dt
 import hmac
@@ -26,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("NN_DATA_DIR", str(BASE / "data")))
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 HOST = "127.0.0.1"
 PORT = 8768
 MAX_BODY = 32768
@@ -590,9 +591,16 @@ def save_sidecar_policy(data,enabled):
     finally:tmp.unlink(missing_ok=True)
 
 def sidecar_probe(name):
+    """Separate TCP refusal from HTTP/protocol failure. Windows loopback refusal can
+    take >2 seconds or arrive as OSError with WSAECONNREFUSED rather than a subclass."""
     port=SIDECAR_PORTS[name]
-    con=http.client.HTTPConnection("127.0.0.1",port,timeout=2)
+    con=http.client.HTTPConnection("127.0.0.1",port,timeout=5)
     try:
+        try:con.connect()
+        except OSError as exc:
+            if isinstance(exc,ConnectionRefusedError) or getattr(exc,"errno",None) in (errno.ECONNREFUSED,10061) or getattr(exc,"winerror",None)==10061:
+                return "offline"
+            return "probe_indeterminate"
         con.request("GET","/api/status?brief=1" if name=="agent2" else "/health")
         response=con.getresponse()
         if name=="agent2" and response.status==200:
@@ -601,9 +609,53 @@ def sidecar_probe(name):
         if name=="pmis_worker" and response.status==401 and response.getheader("Server","").startswith("NNPMIS/1.1"):
             return "online_unauthed"
         return "port_occupied"
-    except ConnectionRefusedError:return "offline"
     except (OSError,ValueError,AttributeError,http.client.HTTPException):return "probe_indeterminate"
     finally:con.close()
+
+PMIS_LEGACY_HASHES={
+ "pmis_worker.py":"6256054b84037e06832f886ebe142203ece3df34266920059c66a285ff639d78",
+ "pmis_ui.py":"acbf7e67c761ad33ea176b82f76db4f3b7c569841fe43ad2583b89e38b41f2cd",
+ "pmis_model.py":"d2e2dff5284cd0a869120baf32ce709d11ccee0753aee7e8e5456c36533979c3",
+ "dispatch19.py":"ce7f7bb637e92bbdc8bccf86fca72d7265c118632f8fc68e01c36e5c80af769d",
+ "dispatch_launcher.py":"41f97621d9f5cc9a6ef050b4165c7339998b8baf4703aa2d71ddd8dd2c63467e"
+}
+def sidecar_code_status(root,name):
+    result={}
+    for filename,expected in SIDECAR_HASHES[name].items():
+        try:
+            p=sidecar_plain(root,filename)
+            if p.stat().st_size>2_000_000:result[filename]="unrecognized";continue
+            actual=hashlib.sha256(p.read_bytes()).hexdigest()
+            result[filename]="expected" if actual==expected else ("known_legacy" if name=="pmis_worker" and PMIS_LEGACY_HASHES.get(filename)==actual else "unrecognized")
+        except FileNotFoundError:result[filename]="missing"
+        except (OSError,ValueError):result[filename]="indeterminate"
+    return result
+
+def windows_manager_status(root):
+    """Expose only fixed enumerations; no files, command arguments, credentials or paths."""
+    result={"installed":False,"authorized":False}
+    try:
+        d=sidecar_plain(root,"windows-manager",True);result["installed"]=True
+        policy=sidecar_plain(d,"grant.json")
+        if policy.stat().st_size<=4096:
+            g=json.loads(policy.read_text(encoding="utf-8"))
+            result["authorized"]=g.get("enabled") is True and type(g.get("schema")) is int and g["schema"]==1
+        p=sidecar_plain(d,"status.json")
+        if p.stat().st_size>65536:return result
+        raw=json.loads(p.read_text(encoding="utf-8"))
+        if raw.get("manager")=="2.0.0":result["version"]="2.0.0"
+        if raw.get("state") in ("authorized","running","blocked","waiting_bridge_1_5_1"):result["state"]=raw["state"]
+        stamp=raw.get("at")
+        if isinstance(stamp,str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00",stamp):result["at"]=stamp
+        cmp=raw.get("components")
+        allowed={"agent2_install","pmis-worker_install","playwright","ollama"}
+        known={"installed","existing_verified","existing_code_conflict","existing_incomplete","existing_race","migration_worker_running",
+               "migration_port_indeterminate","migration_review_pending_write","migration_code_changed","migrated_1_0_to_1_1","chromium_verified",
+               "existing_version_browser_unverified","browser_unverified","present_unverified","deferred_inventory","online","offline","port_occupied","indeterminate","missing_or_nonstandard","start_requested"}
+        if isinstance(cmp,dict):
+            result["components"]={k:cmp[k] for k in allowed if isinstance(cmp.get(k),str) and (cmp[k] in known or re.fullmatch(r"blocked:(?:RuntimeError|OSError|ValueError|FileNotFoundError|TimeoutExpired|CalledProcessError|PermissionError|JSONDecodeError)",cmp[k]))}
+    except (OSError,ValueError,TypeError,AttributeError):pass
+    return result
 
 def sidecar_inspect(data,name):
     """Read only known filenames, code hashes and queue counts; never open tokens or session content."""
@@ -615,10 +667,10 @@ def sidecar_inspect(data,name):
     except FileNotFoundError:return {"install":"missing"}
     except (OSError,ValueError):return {"install":"invalid_path"}
     try:
-        for filename,expected in SIDECAR_HASHES[name].items():
-            p=sidecar_plain(root,filename)
-            if p.stat().st_size>2_000_000 or hashlib.sha256(p.read_bytes()).hexdigest()!=expected:
-                return {"install":"unrecognized_version"}
+        codes=sidecar_code_status(root,name)
+        if any(v!="expected" for v in codes.values()):
+            if all(v=="missing" for v in codes.values()):return {"install":"incomplete","code_status":codes}
+            return {"install":"unrecognized_version","code_status":codes}
         if name=="agent2":
             for filename in ("config.json","stations_2026.json","dashboard.html"):sidecar_plain(root,filename)
             return {"install":"verified","ready":True}
@@ -800,7 +852,7 @@ def execute(obj):
             return {"state":"check_started","note":"Read maintenance_status for result"}
         try: result=json.loads((p/"updates/status.json").read_text(encoding="utf-8"))
         except (OSError,ValueError):result={"state":"not_checked"}
-        return {"update":result,"software":{"git":bool(__import__("shutil").which("git")),"ollama":bool(__import__("shutil").which("ollama")),"winget":bool(__import__("shutil").which("winget"))},"approval":"Activation and installers require local manager"}
+        return {"update":result,"windows_manager":windows_manager_status(p),"software":{"git":bool(__import__("shutil").which("git")),"ollama":bool(__import__("shutil").which("ollama")),"winget":bool(__import__("shutil").which("winget"))},"approval":"Activation and installers require local manager"}
     if action == "write_demo_report":
         return run_ps("demo.ps1")
     raise Fault(400, "Unknown action")
