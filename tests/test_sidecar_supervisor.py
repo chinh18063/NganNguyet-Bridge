@@ -120,3 +120,63 @@ class WindowsProbeTests(unittest.TestCase):
             self.assertTrue(status["authorized"]);self.assertEqual(status["version"],"2.0.0")
             self.assertEqual(status["components"],{"agent2_install":"existing_verified","playwright":"blocked:CalledProcessError"})
             self.assertNotIn("secret",json.dumps(status))
+
+class PmisMigrationTests(unittest.TestCase):
+    def setUp(self):
+        import contextlib, types
+        self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name);self.data=self.root/"data";self.data.mkdir()
+        self.target=self.data/"pmis-worker";self.app=self.target/"app";self.app.mkdir(parents=True)
+        self.state=self.target/"state";self.state.mkdir()
+        (self.state/"session.json").write_bytes(b"preserve session")
+        self.db=self.state/"jobs.sqlite3"
+        with sqlite3.connect(self.db) as c:c.execute("CREATE TABLE jobs(state TEXT)");c.execute("INSERT INTO jobs VALUES('planned')")
+        self.source=self.root/"windows-manager"/"bundle"/"pmis-worker"/"app";self.source.mkdir(parents=True)
+        self.grant=self.root/"windows-manager"/"grant.json";self.grant.write_text(json.dumps(bridge.MANAGER_MIGRATION_GRANT))
+        bridge.save_sidecar_policy(self.data,True)
+        names=("pmis_worker.py","pmis_ui.py","pmis_model.py","dispatch19.py","dispatch_launcher.py")
+        self.old={n:hashlib.sha256(("old-"+n).encode()).hexdigest() for n in names}
+        self.new={n:hashlib.sha256(("new-"+n).encode()).hexdigest() for n in ("pmis_worker.py","pmis_ui.py","pmis_model.py","pmis_status.py")}
+        for n in self.old:(self.app/n).write_bytes(("old-"+n).encode())
+        for n in self.new:(self.source/n).write_bytes(("new-"+n).encode())
+        self.patches=[patch.object(bridge,"PMIS_LEGACY_HASHES",self.old),patch.object(bridge,"SIDECAR_HASHES",{"pmis_worker":self.new})]
+        for p in self.patches:p.start()
+        ctor=lambda src,dest,relative,existed,before,after:types.SimpleNamespace(source=src,target=dest,relative=relative,existed=existed,before=before,after=after)
+        def apply(target,plan):
+            for item in plan:item.target.write_bytes(item.source.read_bytes())
+        self.helper=types.SimpleNamespace(worker_stopped=lambda t:contextlib.nullcontext(),FileUpdate=ctor,apply_plan=Mock(side_effect=apply))
+    def tearDown(self):
+        for p in self.patches:p.stop()
+        self.tmp.cleanup()
+    def run_migration(self):return bridge.migrate_known_pmis(self.data,self.root,helper_loader=lambda r:self.helper,probe=lambda name:"offline")
+    def test_exact_migration_preserves_state(self):
+        before=self.db.read_bytes()
+        self.assertEqual(self.run_migration(),"migrated_1_0_to_1_1")
+        self.assertEqual((self.state/"session.json").read_bytes(),b"preserve session")
+        self.assertEqual(self.db.read_bytes(),before);self.helper.apply_plan.assert_called_once()
+    def test_queue_write_never_migrated(self):
+        for state in ("queued_apply","applying","needs_reconcile"):
+            with sqlite3.connect(self.db) as c:c.execute("UPDATE jobs SET state=?",(state,))
+            self.assertEqual(self.run_migration(),"migration_review_pending_write")
+        self.helper.apply_plan.assert_not_called()
+    def test_revoke_denies_migration(self):
+        self.grant.write_text('{"schema":1,"enabled":false}')
+        self.assertEqual(self.run_migration(),"manager_permission_required")
+        self.helper.apply_plan.assert_not_called()
+    def test_mismatch_never_overwrites(self):
+        (self.app/"pmis_worker.py").write_text("other")
+        self.assertEqual(self.run_migration(),"migration_blocked")
+        self.helper.apply_plan.assert_not_called()
+    def test_bad_bundled_bytes_never_overwrite(self):
+        (self.source/"pmis_model.py").write_text("altered")
+        self.assertEqual(self.run_migration(),"migration_blocked")
+        self.helper.apply_plan.assert_not_called()
+    def test_port_occupied_denies(self):
+        self.assertEqual(bridge.migrate_known_pmis(self.data,self.root,helper_loader=lambda r:self.helper,probe=lambda name:"port_occupied"),"migration_port_not_free")
+        self.helper.apply_plan.assert_not_called()
+    def test_incomplete_backup_blocks(self):
+        d=self.target/"update-backups"/"prior";d.mkdir(parents=True);(d/"IN_PROGRESS").touch()
+        self.assertEqual(self.run_migration(),"migration_incomplete_backup")
+        self.helper.apply_plan.assert_not_called()
+    def test_invalid_helper_hash(self):
+        (self.root/"windows-manager"/"pmis_migration.py").write_text("raise AssertionError('never run')")
+        with self.assertRaises(RuntimeError):bridge.pmis_migration_helper(self.root)
