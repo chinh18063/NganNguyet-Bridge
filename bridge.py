@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("NN_DATA_DIR", str(BASE / "data")))
-VERSION = "1.5.3"
+VERSION = "1.5.4"
 HOST = "127.0.0.1"
 PORT = 8768
 MAX_BODY = 32768
@@ -563,6 +563,104 @@ SIDECAR_HASHES = {'agent2': {'main.py': 'f697b691f3c84eb5580c43603310e5c2425640a
 SIDECAR_PORTS = {"agent2":8770,"pmis_worker":8769}
 SIDECAR_POLICY = "sidecar-supervisor.json"
 
+SIDECAR_RETRY_SECONDS = 300
+SIDECAR_ATTEMPT_WINDOW = 3600
+SIDECAR_MAX_ATTEMPTS = 3
+SIDECAR_STARTUP_GRACE = 120
+
+# Diagnostics never capture/disclose stderr, environment variables, local paths,
+# command lines, job payloads, session keys, or arbitrary exception text.
+# The isolated child maps only fixed messages and exception types to numeric
+# codes. Unknown exits remain unknown; this is diagnostic, not authentication.
+SIDECAR_EXIT_REASONS = {
+    0: "process_exited",
+    70: "ordinary_user_required",
+    71: "worker_lock_busy",
+    72: "dependency_import_failed",
+    73: "queue_database_failure",
+    74: "state_access_denied",
+    75: "port_bind_failed",
+    76: "worker_file_missing",
+    77: "worker_configuration_invalid",
+    78: "startup_os_error",
+    79: "unclassified_worker_failure",
+    130: "process_interrupted",
+}
+SIDECAR_WRAPPER = r"""
+import errno,io,runpy,sqlite3,sys
+class DiagnosticSink(io.TextIOBase):
+    _known={
+        "Run as ordinary Windows user, not Administrator":70,
+        "Real PMIS worker requires Windows":70,
+        "Worker or login utility already running":71,
+    }
+    code=0
+    @property
+    def encoding(self): return "utf-8"
+    def writable(self): return True
+    def write(self,text):
+        # Exact fixed strings only; never store user data, even in memory
+        # beyond the normal string handed to write().
+        if type(text) is str and len(text)<=100:
+            code=self._known.get(text.rstrip("\r\n"))
+            if code: self.code=code
+        return len(text)
+    def flush(self): pass
+
+sys.path.append(sys.argv[1])
+p=sys.argv[2]
+sys.argv=[p,"serve"]
+sink=DiagnosticSink()
+sys.stderr=sink
+try:
+    runpy.run_path(p,run_name="__main__")
+except SystemExit as exc:
+    if exc.code is None or (type(exc.code) is int and exc.code==0):
+        raise SystemExit(0)
+    raise SystemExit(sink.code or 79)
+except KeyboardInterrupt:
+    raise SystemExit(130)
+except ImportError:
+    raise SystemExit(72)
+except sqlite3.Error:
+    raise SystemExit(73)
+except PermissionError:
+    raise SystemExit(74)
+except FileNotFoundError:
+    raise SystemExit(76)
+except OSError as exc:
+    raise SystemExit(75 if getattr(exc,"errno",None) in (errno.EADDRINUSE,10048)
+        or getattr(exc,"winerror",None)==10048 else 78)
+except ValueError:
+    raise SystemExit(77)
+except Exception:
+    raise SystemExit(79)
+"""
+
+def sidecar_exit_failure(code):
+    if type(code) is not int or not -(2**31)<=code<=(2**32-1):
+        return {"reason":"process_exit_unclassified"}
+    return {"reason":SIDECAR_EXIT_REASONS.get(code,"process_exit_unclassified"),"exit_code":code}
+
+def sidecar_launch_failure(exc):
+    # Strictly finite enum, never str(exc), repr(exc), traceback, or filename.
+    if isinstance(exc,PermissionError): reason="launch_access_denied"
+    elif isinstance(exc,FileNotFoundError): reason="launch_file_missing"
+    elif isinstance(exc,OSError): reason="launch_os_error"
+    elif isinstance(exc,RuntimeError): reason="launch_precondition_failed"
+    else: reason="launch_unclassified"
+    return {"reason":reason}
+
+def sidecar_retry(attempts,now):
+    import math
+    active=[t for t in attempts if now-t<SIDECAR_ATTEMPT_WINDOW]
+    delays=[0]
+    if active: delays.append(SIDECAR_RETRY_SECONDS-(now-active[-1]))
+    if len(active)>=SIDECAR_MAX_ATTEMPTS:
+        delays.append(SIDECAR_ATTEMPT_WINDOW-(now-active[0]))
+    return active, max(0,math.ceil(max(delays)))
+
+
 def sidecar_plain(root, relative, directory=False):
     p = _maintenance_plain(Path(root),True)
     parts = Path(relative).parts
@@ -798,7 +896,7 @@ def sidecar_start(data,name):
     entry="main.py" if name=="agent2" else "pmis_worker.py"
     python=Path(sys.executable) if name=="agent2" else sidecar_plain(data,"playwright-venv/Scripts/python.exe")
     # Fixed isolation bootstrap, verified module directory appended after stdlib and venv.
-    wrapper="import runpy,sys;sys.path.append(sys.argv[1]);p=sys.argv[2];sys.argv=[p,'serve'];runpy.run_path(p,run_name='__main__')"
+    wrapper=SIDECAR_WRAPPER
     env=os.environ.copy()
     env.pop("NN_PMIS_STATE",None)
     if name=="pmis_worker":env["NN_PMIS_STATE"]=str(sidecar_plain(data,"pmis-worker/state",True))
@@ -820,14 +918,51 @@ class SidecarSupervisor:
         self.data=Path(data);self.g=gateway;self.probe=probe;self.inspect=inspect;self.launch=launch
         self.clock=clock;self.approve=approve;self.guard=threading.Lock()
         self.events={};self.attempts={n:[] for n in SIDECAR_PORTS};self.procs={}
+        self.started_at={};self.failures={}
         self.permission="not_requested";self.thread=None
     def enabled(self):
         try:return sidecar_policy(self.data)
         except (OSError,ValueError):return False
+    def _event(self,name,state,**fields):
+        self.events[name]={"state":state,**fields}
+
+    def _worker_status(self,name):
+        connection=self.probe(name)
+        info=self.inspect(self.data,name)
+        now=self.clock()
+        active,retry=sidecar_retry(self.attempts[name],now)
+        last=dict(self.events.get(name,{}))
+        failure=self.failures.get(name)
+        p=self.procs.get(name)
+        # Read status before the next scheduled reconciliation, without
+        # starting, killing, or changing the stored process.
+        if connection=="offline" and p is not None:
+            exit_code=p.poll()
+            if exit_code is not None:
+                failure=sidecar_exit_failure(exit_code)
+                if retry: last={"state":"backoff"}
+                elif info.get("ready"):last={"state":"exited"}
+            elif name in self.started_at:
+                elapsed=max(0,int(now-self.started_at[name]))
+                if elapsed>=SIDECAR_STARTUP_GRACE:
+                    last={"state":"startup_stalled","elapsed_seconds":elapsed}
+                else:
+                    last={"state":"starting","elapsed_seconds":elapsed}
+        if connection in ("online","online_unauthed"):last={"state":connection}
+        elif connection=="offline" and (info.get("install")!="verified" or not info.get("ready")):
+            last={"state":"blocked","reason":info.get("reason",info.get("install"))}
+        if connection=="offline" and retry and last.get("state")=="backoff":
+            last["retry_after_seconds"]=retry
+        out={**info,"connection":connection,"last":last,
+             "attempts_in_window":len(active),"next_retry_seconds":retry,
+             "max_attempts_per_hour":SIDECAR_MAX_ATTEMPTS}
+        if failure is not None: out["last_failure"]=dict(failure)
+        return out
+
     def status(self):
         return {"enabled":self.enabled(),"permission":self.permission,
-                "workers":{n:{**self.inspect(self.data,n),"connection":self.probe(n),"last":self.events.get(n,{})} for n in SIDECAR_PORTS},
-                "note":"Port identity is not proof of valid PMIS login or completed jobs; tokens are never read."}
+                "workers":{n:self._worker_status(n) for n in SIDECAR_PORTS},
+                "note":"Port identity is not proof of valid PMIS login or completed jobs; tokens and raw diagnostics are never read or returned. A retry is eligible only after backoff and existing safety checks."}
     def request(self):
         with self.g.lock:
             if self.g.closing or self.g.local_setup_busy:return {"state":"busy"}
@@ -862,9 +997,22 @@ class SidecarSupervisor:
             try:
                 if not self.enabled() or self.g.closing:return
                 connection=self.probe(name)
-                if connection!="offline":self.events[name]={"state":connection};continue
+                if connection!="offline":
+                    self._event(name,connection)
+                    if connection in ("online","online_unauthed"):
+                        self.failures.pop(name,None)
+                    continue
+                now=self.clock()
                 p=self.procs.get(name)
-                if p is not None and p.poll() is None:self.events[name]={"state":"starting"};continue
+                if p is not None:
+                    exit_code=p.poll()
+                    if exit_code is None:
+                        elapsed=max(0,int(now-self.started_at.get(name,now)))
+                        self._event(name,"startup_stalled" if elapsed>=SIDECAR_STARTUP_GRACE else "starting",elapsed_seconds=elapsed)
+                        continue  # never terminate a process, even when stalled
+                    self.procs.pop(name,None);self.started_at.pop(name,None)
+                    self.failures[name]=sidecar_exit_failure(exit_code)
+                    audit("sidecar_process_exited",worker=name,**self.failures[name])
                 info=self.inspect(self.data,name)
                 if name=="pmis_worker" and info.get("code_status")=={"pmis_worker.py":"known_legacy","pmis_ui.py":"known_legacy","pmis_model.py":"known_legacy","pmis_status.py":"missing"}:
                     with self.g.lock:
@@ -872,21 +1020,29 @@ class SidecarSupervisor:
                         self.g.local_setup_busy=True
                     try:
                         migration=migrate_known_pmis(self.data)
-                        self.events[name]={"state":migration};audit("pmis_legacy_migration",state=migration)
+                        self._event(name,migration);audit("pmis_legacy_migration",state=migration)
                     finally:
                         with self.g.lock:self.g.local_setup_busy=False
                     if migration!="migrated_1_0_to_1_1":continue
                     info=self.inspect(self.data,name)
                 if info.get("install")!="verified" or not info.get("ready"):
-                    self.events[name]={"state":"blocked","reason":info.get("reason",info.get("install"))};continue
-                now=self.clock();a=self.attempts[name]=[t for t in self.attempts[name] if now-t<3600]
-                if (a and now-a[-1]<300) or len(a)>=3:
-                    self.events[name]={"state":"backoff"};continue
+                    self._event(name,"blocked",reason=info.get("reason",info.get("install")));continue
+                now=self.clock()
+                a,retry=sidecar_retry(self.attempts[name],now);self.attempts[name]=a
+                if retry>0:
+                    self._event(name,"backoff",retry_after_seconds=retry);continue
                 with self.g.lock:
                     if self.g.closing or self.g.local_setup_busy or not self.enabled():continue
-                    a.append(now);self.procs[name]=self.launch(self.data,name)
-                self.events[name]={"state":"start_requested"};audit("sidecar_start_requested",worker=name)
-            except Exception:self.events[name]={"state":"start_failed"};audit("sidecar_start_failed",worker=name)
+                    a.append(now)
+                    self.started_at[name]=now
+                    self.procs[name]=self.launch(self.data,name)
+                self._event(name,"start_requested");audit("sidecar_start_requested",worker=name)
+            except Exception as exc:
+                self.started_at.pop(name,None)
+                self.failures[name]=sidecar_launch_failure(exc)
+                self._event(name,"start_failed")
+                audit("sidecar_start_failed",worker=name,**self.failures[name])
+
 
 
 def execute(obj):
