@@ -1,7 +1,7 @@
 # Fixed-scope Windows recovery helper. Run only on an authorized PC.
 # WakeDisplay must run in the interactive user's session, not session 0.
 [CmdletBinding()]
-param([Parameter(Mandatory=$true)][ValidateSet('Status','WakeDisplay','RestartAnyDesk')][string]$Action)
+param([Parameter(Mandatory=$true)][ValidateSet('Status','WakeDisplay','RestartAnyDesk','RestartPC')][string]$Action)
 $ErrorActionPreference = 'Stop'
 $sessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
 function Get-RecoveryStatus {
@@ -33,6 +33,13 @@ public static class NNDisplayWake {
             $ret = [NNDisplayWake]::SetThreadExecutionState([uint32]3)
             if ($ret -eq 0) { throw 'SetThreadExecutionState failed.' }
             $result = @{ state='wake_requested'; verified_screen_on=$false; status=(Get-RecoveryStatus) }
+        }
+        'RestartPC' {
+            # No forced application shutdown. An application may block the restart.
+            $shutdown = Join-Path ([Environment]::SystemDirectory) 'shutdown.exe'
+            & $shutdown /r /t 0
+            if ($LASTEXITCODE -ne 0) { throw "Windows restart request rejected: $LASTEXITCODE" }
+            $result = @{ state='restart_requested'; verified_reboot=$false }
         }
         'RestartAnyDesk' {
             $svc = Get-Service -Name 'AnyDesk' -ErrorAction Stop
